@@ -297,7 +297,7 @@ class GuardSettings(PluginConfigBase):
 
 
 class NailongConfig(PluginConfigBase):
-    """奶龙奶蛙表情包助手配置。"""
+    """召唤奶龙插件配置。"""
 
     model_config = {"hide_input_in_errors": True}
 

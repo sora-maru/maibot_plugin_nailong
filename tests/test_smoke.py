@@ -26,7 +26,7 @@ def test_manifest():
     assert manifest["manifest_version"] == 2
     assert manifest["id"] == "github.sora-maru.nailong"
     assert manifest["version"] == "0.1.0"
-    assert manifest["name"] == "奶龙奶蛙表情包助手"
+    assert manifest["name"] == "召唤奶龙"
     assert HAN.search(manifest["description"])
     assert manifest["author"] == {"name": "sora-maru", "url": "https://github.com/sora-maru"}
     assert manifest["license"] == "MIT"

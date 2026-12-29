@@ -2,7 +2,7 @@
   "schema_version": 2,
   "required_capabilities": ["custom_pages", "structured_arguments"],
   "pages": [{
-    "id": "nailong_manager", "title": "奶龙奶蛙助手", "placement": "sidebar", "icon": "puzzle",
+    "id": "nailong_manager", "title": "召唤奶龙", "placement": "sidebar", "icon": "puzzle",
     "mode": "custom", "entry": "webui/index.html", "layout": "viewport",
     "queries": {
       "get_status": {"api": "get_status"}

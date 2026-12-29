@@ -381,7 +381,7 @@ class NailongPlugin(MaiBotPlugin):
             status = await self._status()
             if not status["success"]:
                 return await self._reply(service, session.stream, status["message"])
-            lines = ["奶龙奶蛙助手已加载"]
+            lines = ["召唤奶龙已加载"]
             for source, label in SOURCES.items():
                 item = status["sources"][source]
                 stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(item["synced_at"])) if item["synced_at"] else "未同步"
