@@ -2,9 +2,9 @@
 
 ## 目标与交付边界
 
-用户只需说“来个奶龙”或“奶蛙 开心”，麦麦也能在合适的会话主动选图。一次请求至多发一张。采用**云端索引缓存 + 按需单张拉取**，不克隆、不打包、不预热约 2 GB 的整库素材。
+用户只需说“来个奶龙”或“奶蛙 开心”，麦麦也能在合适的会话主动选图。每次请求最多尝试 3 个不同候选，取到可用图片后只走一次发送链路。采用**云端索引缓存 + 按需单张拉取**，不克隆、不打包、不预热约 2 GB 的整库素材。
 
-阶段 1（0.1.0）交付可注册骨架、中文配置、命令识别与文字提示、模型工具占位、管理页状态、生命周期和冒烟测试。除状态外，管理操作与允许的工具请求返回 `NOT_READY`；不读素材目录、不请求网络、不转码、不发图。下文取图、缓存、限流和发送是后续实现契约。
+阶段 3 已将 Command、Tool 和管理页接入同一抽图管道。启动与状态查询只读取本地索引和目录，首次抽图、过期刷新或手动刷新才访问云端。
 
 ## 分层与目录
 
@@ -13,16 +13,16 @@
 | `_manifest.json`、`requirements.txt` | 身份、版本、发送能力与依赖 |
 | `config.py` | 六个中文分区、约束、归一化和界面元数据 |
 | `plugin.py` | 工厂、生命周期、Command / Tool / 私有 API，获取可信会话 |
-| `nailong_core/__init__.py` | 核心包占位；后续按来源、索引、选图、下载缓存和发送分层 |
+| `nailong_core/__init__.py` | 核心包入口；同目录的 models、network、index_store、image_cache、converter、selector、rate_limit 分别提供模型、网络、索引、缓存、转换、筛选和限流 |
 | `webui.json`、`webui/index.html` | 侧栏自定义页、桥接绑定与内联确认 |
 | `tests/test_smoke.py` | 清单、配置、隔离加载、注册、热更与页面绑定 |
 | `README.md`、`LICENSE`、`.gitignore` | 使用说明、代码许可、本机配置与构建产物排除 |
 
-入口校验会话和权限 → 预占冷却 → 加载索引并合并本地候选 → 筛关键词、格式和近期记录 → 读取单张并验证 → 可选转换 → 发送 → 成功记账。预览复用取图流程，不发送、不消耗聊天冷却和去重额度。
+入口校验会话和权限 → 按会话、群、用户加锁检查冷却 → 加载索引并合并本地候选 → 筛关键词、格式和近期记录 → 读取单张并验证 → 可选转换 → 发送 → 成功记账。预览复用取图流程，不发送、不消耗聊天冷却和去重额度。
 
 ## 双源索引与本地追加
 
-统一记录角色、来源、稳定标识、相对路径、格式、字节数、版本指纹和检索词。只接受正常相对文件路径，拒绝绝对路径、网址、反斜杠、空段和父目录跳转。允许 GIF、PNG、JPEG（jpg/jpeg）和 WebP，扩展名不区分大小写；大小需为正整数，`max_bytes = max_file_size_mb * 1024 * 1024`，默认 5 MB，等于上限可用。
+统一记录角色、来源、稳定标识、相对路径、格式、字节数、版本指纹和检索词。只接受正常相对文件路径，拒绝绝对路径、网址、反斜杠、空段和父目录跳转。允许 GIF、PNG、JPEG（jpg/jpeg）、WebP 和 BMP，扩展名不区分大小写；大小需为正整数，`max_bytes = max_file_size_mb * 1024 * 1024`，默认 5 MB，等于上限可用。
 
 ### 奶龙：GeorgeNaNN/nailong-memes（main）
 
@@ -48,7 +48,7 @@
 
 每源独立精简 JSON 索引，包含格式版本、来源配置指纹、抓取时间和记录。仓库、分支、大小、修复版偏好变化即失效。有效期 `index_ttl_hours` 默认 24 小时；按需刷新，同源在途合并。限制索引响应大小，校验结构后写同目录临时文件并原子替换。刷新失败保留同指纹旧索引并标注过期；首次失败则只用本地。关闭源后不使用其旧索引。
 
-`local_nailong_dir` 和 `local_naiwa_dir` 留空禁用。用户自放图片按角色追加，不复制进下载缓存；文件名参与搜索。解析真实路径并限制在指定根目录内，不跟随外部链接。读取前后检查体积和内容，文件消失则跳过。云端不可用可回落同角色本地候选；清缓存不可删除本地原件。
+`local_nailong_dir` 和 `local_naiwa_dir` 留空分别扫描数据目录下的 `local/nailong`、`local/naiwa`。用户自放图片按角色追加，不复制进下载缓存；文件名参与搜索。解析真实路径并限制在指定根目录内，不跟随外部链接。读取前后检查体积和内容，文件消失则跳过。云端不可用可回落同角色本地候选；清缓存不可删除本地原件。
 
 ## 网络和磁盘预算
 
@@ -63,7 +63,7 @@
 
 **Tool**：`send_nailong_or_naiwa_meme(character="random", keyword_or_mood="")`。麦麦可主动或被点名时调用，默认关闭；角色限定 `random/nailong/naiwa`。只把这两个参数暴露给模型。按参考插件从宿主注入的 `kwargs["stream_id"]`、`kwargs["chat_id"]`、`message["session_id"]` 依次取首个有效值，缺失报 `NO_SESSION`。命令首选 Runner 的 `stream_id`，否则取消息会话。不得从关键词或模型参数指定目标群。
 
-两入口共用总开关、群号和用户上下文。`off` 不限制，`whitelist` 仅允许名单内群，`blacklist` 排除名单内群；明确为群聊却缺少群号时限制模式拒绝。私聊不受群名单限制。用单调时钟在同一临界区检查群级、用户级冷却（默认 5 秒、10 秒，零关闭），并发请求不可同时通过；失败释放预占，`notify_on_cooldown` 默认静默。阶段 1 已做开关和群名单判断，冷却留待接入发送管道。
+两入口共用总开关、群号和用户上下文。`off` 不限制，`whitelist` 仅允许名单内群，`blacklist` 排除名单内群；明确为群聊却缺少群号时限制模式拒绝。私聊不受群名单限制。用单调时钟在同一临界区检查群级、用户级冷却（默认 5 秒、10 秒，零关闭），并发请求不可同时通过；发送成功才写入时间戳，`notify_on_cooldown` 默认静默。状态查询与管理预览不占用冷却。
 
 按角色合并候选，再匹配归一化文件名、标题、描述、情绪、标签和系列。未命中且 `fallback_random_on_miss` 开启才去掉关键词，不放宽角色或格式。按会话维护最近 `dedup_window_size` 张成功图片的稳定标识，零关闭；候选耗尽时从最旧记录逐个放宽，发送失败不入窗。
 
@@ -71,8 +71,8 @@
 
 1. `only_gif` 优先：仅接收经解码确认的多帧 GIF，不以静态转码冒充动图。原生 GIF 直接保留，不重新编码。
 2. 启用 `convert_static_to_gif` 时，仅对非 GIF 静态图用 Pillow 在内存转单帧 GIF。先转 RGBA，按 `static_gif_max_side` 等比缩小，保留透明遮罩，量化时预留透明索引并处理半透明边缘，写入 BytesIO。转换失败或结果超限使用已验证原图，不写回原件。
-3. 默认 `await ctx.send.emoji(emoji_data, stream_id)`，参数为纯 base64，不带数据网址前缀。明确失败且 `fallback_to_image` 开启才调用一次 `await ctx.send.image(image_data, stream_id)`；未知投递状态不重复发送。图片模式直接走后者。文字提示使用 `ctx.send.text(text, stream_id)`，无需表情库读取权限。
-4. Runner 注入配置后通知 `on_config_update`；仅自身范围递增 `config_generation`。卸载置停止态并使旧代次失效。异步任务捕获代次，恢复后及写缓存、发送前复核；已发出的请求无法撤回，不把旧结果写入新状态。未来引入客户端和后台任务时，卸载须取消并等待任务、关闭客户端。
+3. 默认 `await ctx.send.emoji(emoji_data, stream_id)`，参数为纯 base64，不带数据网址前缀。返回 False 或抛异常且 `fallback_to_image` 开启才调用一次 `await ctx.send.image(image_data, stream_id)`；不因发送失败重新抽图。图片模式直接走后者。文字提示使用 `ctx.send.text(text, stream_id)`，无需表情库读取权限。
+4. Runner 注入配置后通知 `on_config_update`；仅自身范围递增 `config_generation`。卸载置停止态并使旧代次失效。异步任务捕获代次，恢复后及写缓存、发送前复核；已发出的请求无法撤回，不把旧结果写入新状态。重载和卸载停用旧服务，关闭 HTTP 客户端并隔离索引和缓存写入。
 
 ## 管理页与兼容性
 
@@ -80,11 +80,11 @@
 
 | 绑定 | 私有 API | 目标 |
 |---|---|---|
-| query: status | nailong_web_status | 加载、开关、配置代次；后续加索引时间与容量 |
-| action: refresh | nailong_web_refresh | 分源手动刷新并报告各自结果 |
-| action: preview | nailong_web_preview | 按角色和心情测试抽图，返回受限缩略图，不发消息 |
-| action: probe | nailong_web_probe | 分别检测 raw、API 加速与直连，不接受任意目标地址 |
-| action: clear_cache | nailong_web_clear_cache | 仅清理下载缓存，返回释放量 |
+| query: get_status | get_status | 加载、开关、配置代次、索引时间与容量 |
+| action: refresh_index | refresh_index | 分源手动刷新并报告各自结果 |
+| action: test_draw | test_draw | 按角色和心情测试抽图，返回最长边 420 像素、编码前不超过 36 KiB 的 PNG 首帧缩略图，不发消息 |
+| action: check_connectivity | check_connectivity | 分别检测 raw、API 加速与直连，不接受任意目标地址 |
+| action: clear_cache | clear_cache | 仅清理下载缓存，返回释放量 |
 
 | Host 声明范围 | SDK 2.23.0–2.23.x | SDK 2.24.0–2.24.x |
 |---|---|---|

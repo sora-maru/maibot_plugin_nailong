@@ -25,7 +25,8 @@ class AccessAndRateLimiter:
         listed = str(group_id) in self.guard.group_list
         return listed if self.guard.group_mode == "whitelist" else not listed
 
-    def check_and_acquire(self, group_id: str, user_id: str, *, is_group: bool = False) -> AccessDecision:
+    def check_and_acquire(self, group_id: str, user_id: str, *, is_group: bool = False,
+                          commit: bool = True) -> AccessDecision:
         if not self.allows_group(group_id, is_group=is_group):
             return AccessDecision(False, reason="forbidden")
         now = self._clock()
@@ -38,6 +39,7 @@ class AccessAndRateLimiter:
         remaining = max((self._expires.get(key, now) - now for key in active), default=0)
         if remaining > 0:
             return AccessDecision(False, remaining, "cooldown")
-        for key, duration in active.items():
-            self._expires[key] = now + duration
+        if commit:
+            for key, duration in active.items():
+                self._expires[key] = now + duration
         return AccessDecision(True)

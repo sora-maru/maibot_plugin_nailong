@@ -1,4 +1,13 @@
+import asyncio
+import base64
+import logging
+import math
 import re
+import time
+from contextlib import AsyncExitStack
+from dataclasses import asdict, dataclass
+from io import BytesIO
+from pathlib import Path
 from typing import Any
 
 from maibot_sdk import API, CONFIG_RELOAD_SCOPE_SELF, Command, MaiBotPlugin, Tool
@@ -6,16 +15,28 @@ from maibot_sdk.types import ToolParameterInfo
 
 if __package__:
     from .config import NailongConfig, TriggerSettings
+    from .nailong_core.image_cache import ImageCache
+    from .nailong_core.index_store import IndexStore
+    from .nailong_core.network import AsyncHttpClient, build_raw_url, build_trees_api_url
+    from .nailong_core.rate_limit import AccessAndRateLimiter
+    from .nailong_core.selector import MemeSelector
 else:
     from config import NailongConfig, TriggerSettings
+    from nailong_core.image_cache import ImageCache
+    from nailong_core.index_store import IndexStore
+    from nailong_core.network import AsyncHttpClient, build_raw_url, build_trees_api_url
+    from nailong_core.rate_limit import AccessAndRateLimiter
+    from nailong_core.selector import MemeSelector
 
 
-NOT_READY = "当前为开发骨架，尚未接入图库和发图服务。"
-CHARACTERS = ["random", "nailong", "naiwa"]
+logger = logging.getLogger(__name__)
+SOURCES = {"nailong": "奶龙", "naiwa": "奶蛙"}
+CHARACTERS = ["random", *SOURCES]
+IGNORED = (False, "", 0)
 
 
 def command_pattern(trigger: TriggerSettings) -> str:
-    prefix = re.escape(trigger.prefix)
+    prefix = f"(?P<prefix>{re.escape(trigger.prefix)})"
     if not trigger.require_prefix:
         prefix = f"(?:{prefix})?"
     aliases = trigger.nailong_aliases + trigger.naiwa_aliases + trigger.random_aliases + trigger.status_aliases
@@ -23,8 +44,84 @@ def command_pattern(trigger: TriggerSettings) -> str:
     return rf"\A\s*{prefix}(?P<alias>{names})(?:[ \t]+(?P<keyword>\S[^\r\n]{{0,79}}))?\s*\Z"
 
 
-def unavailable(code: str = "NOT_READY", message: str = NOT_READY) -> dict:
+def failure(code: str, message: str) -> dict:
     return {"success": False, "code": code, "message": message}
+
+
+def _dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+@dataclass(frozen=True)
+class Session:
+    stream: str
+    group: str
+    user: str
+    is_group: bool
+
+    @classmethod
+    def resolve(cls, args: dict):
+        message = _dict(args.get("message"))
+        info = _dict(message.get("message_info"))
+
+        def identifier(kind: str) -> str:
+            key = kind + "_id"
+            for container in (args, message, info):
+                value = container.get(key) or _dict(container.get(kind + "_info")).get(key)
+                if value:
+                    return str(value)
+            return ""
+
+        stream = args.get("stream_id") or args.get("chat_id") or message.get("session_id") or ""
+        group = identifier("group")
+        return cls(str(stream), group, identifier("user"), bool(group or (args.get("scope") or message.get("scope")) == "group"))
+
+
+def _preview(data: bytes) -> str:
+    from PIL import Image
+
+    with Image.open(BytesIO(data)) as image:
+        image.thumbnail((420, 420), Image.Resampling.LANCZOS)
+        frame = image.convert("RGBA")
+    frame.info.clear()
+    while True:
+        output = BytesIO()
+        frame.save(output, format="PNG")
+        if output.tell() <= 36 * 1024:
+            return "data:image/png;base64," + base64.b64encode(output.getvalue()).decode("ascii")
+        frame.thumbnail((max(1, frame.width * 2 // 3), max(1, frame.height * 2 // 3)), Image.Resampling.LANCZOS)
+
+
+class Services:
+    def __init__(self, config: NailongConfig, paths):
+        self.config = config
+        network = config.network
+        self.client = AsyncHttpClient(network.request_timeout_seconds, network.http_proxy)
+        self.index = IndexStore(Path(paths.data_dir), config, self.client)
+        self.cache = ImageCache(Path(paths.runtime_dir), network.cache_max_entries, network.cache_max_mb)
+        self.selector = MemeSelector(config.send.dedup_window_size)
+        self.limiter = AccessAndRateLimiter(config.guard)
+        self.locks = [asyncio.Lock() for _ in range(128)]
+
+    async def close(self):
+        await asyncio.gather(self.index.close(), self.cache.close(), self.client.aclose())
+
+    async def status(self) -> dict:
+        sources = {}
+        for source in SOURCES:
+            _, state = await self.index.get_entries(source, offline=True)
+            sources[source] = {**asdict(state), "enabled": getattr(self.config.sources, f"enable_{source}")}
+        network = self.config.network
+        cache = await self.cache.stats()
+        cache.update(max_entries=network.cache_max_entries, max_mb=network.cache_max_mb)
+        send = self.config.send
+        return {"sources": sources, "cache": cache, "config": {
+            "send_mode": send.mode, "only_gif": send.only_gif, "convert_static_to_gif": send.convert_static_to_gif,
+            "fallback_to_image": send.fallback_to_image, "dedup_window_size": send.dedup_window_size,
+            "enable_tool": self.config.trigger.enable_tool, "enable_command": self.config.trigger.enable_command,
+            "index_ttl_hours": self.config.sources.index_ttl_hours, "max_file_size_mb": self.config.sources.max_file_size_mb,
+            "accelerated": bool(network.github_proxy_prefix), "proxy_for_api": network.proxy_for_api,
+        }}
 
 
 class NailongPlugin(MaiBotPlugin):
@@ -33,7 +130,8 @@ class NailongPlugin(MaiBotPlugin):
     def __init__(self) -> None:
         super().__init__()
         self.config_generation = 0
-        self._loaded = False
+        self.services: Services | None = None
+        self._lifecycle = asyncio.Lock()
 
     def get_components(self) -> list[dict[str, Any]]:
         components = super().get_components()
@@ -43,61 +141,183 @@ class NailongPlugin(MaiBotPlugin):
                 component["metadata"]["command_pattern"] = command_pattern(trigger)
         return components
 
+    async def _start(self):
+        service = Services(self.config, self.ctx.paths)
+        try:
+            for source in SOURCES:
+                try:
+                    await service.index.get_entries(source, offline=True)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    logger.warning("本地索引预加载失败：%s / %s", source, type(exc).__name__)
+        except BaseException:
+            await service.close()
+            raise
+        self.services = service
+
     async def on_load(self) -> None:
-        self._loaded = True
+        async with self._lifecycle:
+            if self.services is None:
+                await self._start()
+
+    async def _stop(self):
+        self.config_generation += 1
+        old, self.services = self.services, None
+        if old:
+            await old.close()
 
     async def on_config_update(self, scope: str, config_data: dict[str, Any], version: str) -> None:
         if scope == CONFIG_RELOAD_SCOPE_SELF:
-            self.config_generation += 1
+            async with self._lifecycle:
+                loaded = self.services is not None
+                await self._stop()
+                if loaded:
+                    await self._start()
 
     async def on_unload(self) -> None:
-        self._loaded = False
-        self.config_generation += 1
+        async with self._lifecycle:
+            await self._stop()
 
-    def _current(self, generation: int) -> bool:
-        return self._loaded and generation == self.config_generation and self.config.plugin.enabled
+    def _current(self, service: Services) -> bool:
+        return self.services is service and self.config is service.config
 
-    def _allowed(self, context: dict) -> bool:
-        message = context.get("message") or {}
-        info = message.get("message_info") or {}
-        group = message.get("group_info") or info.get("group_info") or {}
-        group_id = context.get("group_id") or message.get("group_id") or group.get("group_id")
-        guard = self.config.guard
-        if guard.group_mode == "off":
-            return True
-        if not group_id:
-            return (context.get("scope") or message.get("scope")) != "group"
-        return (str(group_id) in guard.group_list) == (guard.group_mode == "whitelist")
+    async def _send(self, service: Services, data: bytes, stream: str) -> str:
+        encoded = base64.b64encode(data).decode("ascii")
+        settings = service.config.send
+        methods = [settings.mode]
+        if settings.mode == "emoji" and settings.fallback_to_image:
+            methods.append("image")
+        for method in methods:
+            if not self._current(service):
+                break
+            try:
+                if await getattr(self.ctx.send, method)(encoded, stream):
+                    return method
+            except Exception as exc:
+                logger.warning("图片发送失败：%s / %s", method, type(exc).__name__)
+        return ""
+
+    async def _draw(self, character: str, keyword: str, session: Session | None = None) -> dict:
+        service = self.services
+        if not service or not self._current(service):
+            return failure("NOT_READY", "助手未加载或正在更新。")
+        if character not in CHARACTERS or not isinstance(keyword, str) or len(keyword) > 80:
+            return failure("INVALID_ARGUMENT", "角色或关键词无效。")
+        start = time.monotonic()
+        async with AsyncExitStack() as stack:
+            if session:
+                if not service.config.plugin.enabled:
+                    return failure("PERMISSION_DENIED", "插件未启用。")
+                if not session.stream:
+                    return failure("NO_SESSION", "缺少当前会话。")
+                keys = [("stream", session.stream), ("group", session.group), ("user", session.user)]
+                for slot in sorted({hash(key) % len(service.locks) for key in keys if key[1]}):
+                    await stack.enter_async_context(service.locks[slot])
+                decision = service.limiter.check_and_acquire(session.group, session.user, is_group=session.is_group, commit=False)
+                if decision.reason == "forbidden":
+                    return failure("PERMISSION_DENIED", "当前群聊未获得授权。")
+                if not decision.allowed:
+                    return failure("COOLDOWN", f"请在 {math.ceil(decision.retry_after)} 秒后再试。")
+            try:
+                if not self._current(service):
+                    return failure("STALE", "配置已更新，请重试。")
+                sources = SOURCES if character == "random" else [character]
+                groups = await asyncio.gather(*(service.index.get_entries(source) for source in sources))
+                entries = [entry for pool, _ in groups for entry in pool]
+                settings = service.config.send
+                choices, fallback = service.selector.candidates(
+                    entries, session.stream if session else "", character, keyword.strip(), only_gif=settings.only_gif,
+                    fallback_random_on_miss=settings.fallback_random_on_miss, limit=3,
+                )
+                for entry in choices:
+                    if not self._current(service):
+                        return failure("STALE", "配置已更新，请重试。")
+                    try:
+                        media = await service.cache.prepare(entry, service.config, service.client, fallback_random=fallback)
+                        preview = "" if session else await asyncio.to_thread(_preview, media.final_bytes)
+                        break
+                    except Exception as exc:
+                        logger.warning("候选图片不可用：%s", type(exc).__name__)
+                else:
+                    if not choices:
+                        return failure("NO_MATCH", "没有符合条件的表情，请检查图库或更换关键词。")
+                    return failure("MEDIA_FAILED", "候选图片均不可用，请稍后再试。")
+            except Exception as exc:
+                logger.warning("图库读取失败：%s", type(exc).__name__)
+                return failure("INDEX_FAILED", "图库读取失败，请检查索引状态。")
+            if not self._current(service):
+                return failure("STALE", "配置已更新，请重试。")
+            result = {"success": True, "character": entry.source, "entry_id": entry.id if session else entry.id[:200],
+                      "title": entry.title if session else entry.title[:160],
+                      "format": media.final_ext, "converted_to_gif": media.converted_to_gif, "fallback_random": fallback,
+                      "from_cache": media.from_cache, "origin": entry.origin, "size_bytes": len(media.final_bytes),
+                      "elapsed_ms": round((time.monotonic() - start) * 1000)}
+            if not session:
+                return {**result, "preview_data_url": preview, "message": "预览成功，未发送到聊天。"}
+            method = await self._send(service, media.final_bytes, session.stream)
+            if not self._current(service):
+                return failure("STALE", "配置已更新，请重试。")
+            if not method:
+                return failure("SEND_FAILED", "表情发送失败，请检查平台支持和发送权限。")
+            service.selector.mark_sent(session.stream, entry)
+            service.limiter.check_and_acquire(session.group, session.user, is_group=session.is_group)
+            return {**result, "send_method": method, "message": f"已发送{SOURCES[entry.source]}表情。"}
+
+    async def _reply(self, service, stream, text):
+        if not self._current(service):
+            return IGNORED
+        try:
+            sent = await self.ctx.send.text(text, stream)
+        except Exception as exc:
+            logger.warning("文字发送失败：%s", type(exc).__name__)
+            return IGNORED
+        return (True, text, 2) if sent and self._current(service) else IGNORED
 
     @Command("nailong", description="点选奶龙、奶蛙或查询状态", pattern=command_pattern(TriggerSettings()))
     async def handle_nailong(
         self, stream_id: str = "", matched_groups: dict | None = None, **kwargs: Any,
     ) -> tuple[bool, str, int]:
-        generation = self.config_generation
-        if not self._current(generation) or not self.config.trigger.enable_command or not self._allowed(kwargs):
-            return False, "", 0
-        message = kwargs.get("message") or {}
-        stream_id = stream_id or message.get("session_id")
-        trigger = self.config.trigger
-        raw = kwargs.get("text") or message.get("processed_plain_text")
-        if raw and not matched_groups:
-            match = re.fullmatch(command_pattern(trigger), raw)
-            matched_groups = match.groupdict() if match else None
-        alias = (matched_groups or {}).get("alias")
-        if not stream_id or alias not in (
-            trigger.nailong_aliases + trigger.naiwa_aliases + trigger.random_aliases + trigger.status_aliases
-        ):
-            return False, "", 0
-        reply = NOT_READY
+        service = self.services
+        if not service or not self._current(service) or not service.config.plugin.enabled:
+            return IGNORED
+        trigger = service.config.trigger
+        session = Session.resolve(dict(kwargs, stream_id=stream_id))
+        if not trigger.enable_command or not session.stream or not service.limiter.allows_group(session.group, is_group=session.is_group):
+            return IGNORED
+        message = _dict(kwargs.get("message"))
+        raw = kwargs.get("text") or message.get("processed_plain_text") or message.get("text")
+        if not raw and matched_groups:
+            raw = (matched_groups.get("prefix") or "") + (matched_groups.get("alias") or "")
+            if matched_groups.get("keyword"):
+                raw += " " + matched_groups["keyword"]
+        match = re.fullmatch(command_pattern(trigger), raw) if isinstance(raw, str) else None
+        if not match:
+            return IGNORED
+        alias, keyword = match["alias"], match["keyword"] or ""
         if alias in trigger.status_aliases:
-            reply = f"奶龙奶蛙助手已加载，配置代次 {generation}。{NOT_READY}"
-        sent = await self.ctx.send.text(reply, stream_id)
-        if not self._current(generation) or not sent:
-            return False, "", 0
-        return True, reply, 2
+            if keyword:
+                return IGNORED
+            status = await self.get_status()
+            if not status["success"]:
+                return await self._reply(service, session.stream, status["message"])
+            lines = ["奶龙奶蛙助手已加载"]
+            for source, label in SOURCES.items():
+                item = status["sources"][source]
+                stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(item["synced_at"])) if item["synced_at"] else "未同步"
+                lines.append(f"{label}：共 {item['total_count']} 张，GIF {item['gif_count']}，静态 {item['static_count']}，"
+                             f"本地 {item['local_count']}，最近同步：{stamp}" + ("（已过期）" if item["stale"] else ""))
+            cache = status["cache"]
+            lines.append(f"缓存：{cache['file_count']} 张，{cache['total_mb']:.2f} / {cache['max_mb']} MB")
+            return await self._reply(service, session.stream, "\n".join(lines))
+        character = "nailong" if alias in trigger.nailong_aliases else "naiwa" if alias in trigger.naiwa_aliases else "random"
+        result = await self._draw(character, keyword, session)
+        if not self._current(service) or result.get("code") == "PERMISSION_DENIED":
+            return IGNORED
+        if result["success"] or (result["code"] == "COOLDOWN" and not service.config.guard.notify_on_cooldown):
+            return True, "", 2
+        return await self._reply(service, session.stream, result["message"])
 
     @Tool(
-        "send_nailong_or_naiwa_meme", description="在当前会话按角色和心情点选表情包（开发中，暂不发送）。",
+        "send_nailong_or_naiwa_meme", description="在当前会话按角色和心情点选表情包。",
         parameters=[
             ToolParameterInfo(name="character", description="随机、奶龙或奶蛙。", enum_values=CHARACTERS,
                               required=False, default="random"),
@@ -107,39 +327,85 @@ class NailongPlugin(MaiBotPlugin):
     async def send_nailong_or_naiwa_meme(
         self, character: str = "random", keyword_or_mood: str = "", **kwargs: Any,
     ) -> dict:
-        if not self._current(self.config_generation) or not self.config.trigger.enable_tool or not self._allowed(kwargs):
-            return unavailable("PERMISSION_DENIED", "当前未允许调用表情工具。")
-        message = kwargs.get("message") or {}
-        stream_id = kwargs.get("stream_id") or kwargs.get("chat_id") or message.get("session_id")
-        if not stream_id:
-            return unavailable("NO_SESSION", "缺少当前会话。")
-        if character not in CHARACTERS or not isinstance(keyword_or_mood, str) or len(keyword_or_mood) > 80:
-            return unavailable("INVALID_ARGUMENT", "角色或关键词无效。")
-        return unavailable()
+        if not self.config.trigger.enable_tool or not self.config.plugin.enabled:
+            return failure("PERMISSION_DENIED", "当前未允许调用表情工具。")
+        return await self._draw(character, keyword_or_mood, Session.resolve(kwargs))
 
-    @API("nailong_web_status", description="查看加载状态和来源开关", public=False)
-    async def nailong_web_status(self) -> dict:
-        sources = self.config.sources
-        return {
-            "success": True, "loaded": self._loaded, "enabled": self.config.plugin.enabled,
-            "generation": self.config_generation, "nailong": sources.enable_nailong, "naiwa": sources.enable_naiwa,
-        }
+    @API("get_status", description="查看图库、缓存和发送设置", public=False)
+    async def get_status(self) -> dict:
+        service = self.services
+        if not service:
+            return {**failure("NOT_READY", "助手尚未加载。"), "loaded": False}
+        try:
+            status = await service.status()
+        except OSError:
+            return failure("STORAGE_ERROR", "读取失败，请检查缓存目录权限。")
+        if not self._current(service):
+            return failure("STALE", "配置已更新，请重试。")
+        return {**status, "success": True, "loaded": True, "enabled": service.config.plugin.enabled,
+                "generation": self.config_generation}
 
-    @API("nailong_web_refresh", description="手动刷新双源索引", public=False)
-    async def nailong_web_refresh(self) -> dict:
-        return unavailable()
+    @API("refresh_index", description="刷新指定图库索引", public=False)
+    async def refresh_index(self, source: str = "all") -> dict:
+        service = self.services
+        if not service:
+            return failure("NOT_READY", "助手未加载。")
+        if source not in ("all", *SOURCES):
+            return failure("INVALID_ARGUMENT", "图库选择无效。")
+        start = time.monotonic()
+        targets = SOURCES if source == "all" else [source]
+        try:
+            states = await asyncio.gather(*(service.index.get_entries(name, force=True) for name in targets))
+        except RuntimeError:
+            return failure("STALE", "配置已更新，请重试。")
+        if not self._current(service):
+            return failure("STALE", "配置已更新，请重试。")
+        result = await self.get_status()
+        if any(state.last_error for _, state in states):
+            result.update(failure("REFRESH_FAILED", "部分图库刷新失败，已保留可用索引。"))
+        result["elapsed_ms"] = round((time.monotonic() - start) * 1000)
+        return result
 
-    @API("nailong_web_preview", description="抽取一张测试预览，不发消息", public=False)
-    async def nailong_web_preview(self, character: str = "random", keyword_or_mood: str = "") -> dict:
-        return unavailable()
+    @API("test_draw", description="抽取一张测试预览，不发消息", public=False)
+    async def test_draw(self, character: str = "random", keyword_or_mood: str = "") -> dict:
+        return await self._draw(character, keyword_or_mood)
 
-    @API("nailong_web_probe", description="检查仓库加速连通性", public=False)
-    async def nailong_web_probe(self) -> dict:
-        return unavailable()
+    @API("check_connectivity", description="检查仓库加速连通性", public=False)
+    async def check_connectivity(self) -> dict:
+        service = self.services
+        if not service:
+            return failure("NOT_READY", "助手未加载。")
+        sources = service.config.sources
+        prefix = service.config.network.github_proxy_prefix
+        probes = []
+        for label, address in (("直连", ""), ("加速", prefix)):
+            if label == "加速" and not address:
+                continue
+            probes.extend([
+                ("目录树接口 · " + label, build_trees_api_url(sources.nailong_repo, sources.nailong_branch, address, True)),
+                ("原始文件 · " + label, build_raw_url(sources.naiwa_repo, sources.naiwa_branch, "metadata.json", address)),
+            ])
+        try:
+            results = await asyncio.gather(*(service.client.probe_url(url) for _, url in probes))
+        except RuntimeError:
+            return failure("STALE", "配置已更新，请重试。")
+        if not self._current(service):
+            return failure("STALE", "配置已更新，请重试。")
+        return {"success": True, "results": [{"name": name, **result} for (name, _), result in zip(probes, results)]}
 
-    @API("nailong_web_clear_cache", description="清空下载缓存", public=False)
-    async def nailong_web_clear_cache(self) -> dict:
-        return unavailable()
+    @API("clear_cache", description="只清空下载图片缓存", public=False)
+    async def clear_cache(self) -> dict:
+        service = self.services
+        if not service:
+            return failure("NOT_READY", "助手未加载。")
+        try:
+            released = await service.cache.clear()
+            cache = await service.cache.stats()
+        except OSError:
+            return failure("STORAGE_ERROR", "清理失败，请检查缓存目录权限。")
+        if not self._current(service):
+            return failure("STALE", "配置已更新，请重试。")
+        return {"success": True, "released_bytes": released, "cache": cache}
 
 
 def create_plugin() -> NailongPlugin:

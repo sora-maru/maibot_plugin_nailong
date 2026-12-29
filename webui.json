@@ -5,16 +5,18 @@
     "id": "nailong_manager", "title": "奶龙奶蛙助手", "placement": "sidebar", "icon": "puzzle",
     "mode": "custom", "entry": "webui/index.html", "layout": "viewport",
     "queries": {
-      "status": {"api": "nailong_web_status"}
+      "get_status": {"api": "get_status"}
     },
     "actions": {
-      "refresh": {"api": "nailong_web_refresh"},
-      "preview": {"api": "nailong_web_preview", "parameters": {
+      "refresh_index": {"api": "refresh_index", "parameters": {
+        "source": {"type": "string", "choices": ["all", "nailong", "naiwa"]}
+      }},
+      "test_draw": {"api": "test_draw", "parameters": {
         "character": {"type": "string", "choices": ["random", "nailong", "naiwa"]},
         "keyword_or_mood": {"type": "string", "max_length": 80}
       }},
-      "probe": {"api": "nailong_web_probe"},
-      "clear_cache": {"api": "nailong_web_clear_cache"}
+      "check_connectivity": {"api": "check_connectivity"},
+      "clear_cache": {"api": "clear_cache"}
     }
   }]
 }

@@ -3,7 +3,7 @@
   "id": "github.sora-maru.nailong",
   "version": "0.1.0",
   "name": "奶龙奶蛙表情包助手",
-  "description": "通过中文指令或麦麦工具按角色和心情点选表情包。当前为开发骨架，提供双源配置、状态查询与管理入口，尚未开放发图。",
+  "description": "通过中文指令或麦麦工具按角色和心情点选表情包。支持云端按需下载、本地图库、动图优化与管理页预览。",
   "author": {"name": "sora-maru", "url": "https://github.com/sora-maru"},
   "license": "MIT",
   "urls": {

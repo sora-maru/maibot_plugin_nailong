@@ -1,0 +1,297 @@
+import asyncio
+import base64
+import json
+from io import BytesIO
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+import pytest_asyncio
+from maibot_sdk import CONFIG_RELOAD_SCOPE_SELF
+from PIL import Image
+
+import plugin as module
+from nailong_core.network import AsyncHttpClient
+
+
+pytestmark = pytest.mark.asyncio
+IGNORED = (False, "", 0)
+
+
+def png(noisy=False):
+    image = Image.effect_noise((800, 700), 100).convert("RGB") if noisy else Image.new("RGB", (20, 15), "red")
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def tree(*names):
+    return {"tree": [{"path": "images/" + name, "size": 200, "type": "blob"} for name in names]}
+
+
+def metadata():
+    return {"assets": [{"file": "images/happy.png", "stableID": "frog-happy", "title": {"zh": "笑脸"},
+                         "mood": {"en": "happy"}, "type": "image", "format": "png", "bytes": 200}]}
+
+
+@pytest_asyncio.fixture
+async def setup_plugin(tmp_path, monkeypatch):
+    calls = []
+    image = png()
+    plugins = []
+
+    async def create(handler=None, **updates):
+        async def transport(request):
+            calls.append(request)
+            if handler:
+                return await handler(request)
+            if request.url.host == "api.github.com":
+                return httpx.Response(200, json=tree("dragon.png"))
+            if request.url.path.endswith("metadata.json"):
+                return httpx.Response(200, json=metadata())
+            return httpx.Response(200, content=image)
+
+        monkeypatch.setattr(module, "AsyncHttpClient", lambda *args: AsyncHttpClient(*args, transport=httpx.MockTransport(transport)))
+        plugin = module.create_plugin()
+        plugins.append(plugin)
+        settings = plugin.get_default_config()
+        for section, changes in updates.items():
+            settings[section].update(changes)
+        plugin.set_plugin_config(settings)
+        paths = SimpleNamespace(data_dir=tmp_path / "data", runtime_dir=tmp_path / "runtime")
+        send = SimpleNamespace(**{key: AsyncMock(return_value=True) for key in ("emoji", "image", "text")})
+        plugin._set_context(SimpleNamespace(paths=paths, send=send))
+        await plugin.on_load()
+        return plugin, send, calls
+
+    yield create
+    for plugin in plugins:
+        if plugin.services:
+            await plugin.on_unload()
+
+
+@pytest.mark.parametrize("text", ["奶蛙 开心", "/来只奶蛙 开心", "蛙来", "随机表情", "龙来", "/奶龙"])
+async def test_command_and_sdk_context(setup_plugin, text):
+    plugin, send, calls = await setup_plugin(send={"fallback_random_on_miss": False})
+    assert not calls
+    message = {"session_id": "session", "processed_plain_text": text,
+               "message_info": {"group_info": {"group_id": 123}, "user_info": {"user_id": 456}}}
+    assert await plugin.handle_nailong(message=message) == (True, "", 2)
+    encoded, target = send.emoji.await_args.args
+    assert target == "session" and not encoded.startswith("data:")
+    with Image.open(BytesIO(base64.b64decode(encoded, validate=True))) as result:
+        assert result.format == "GIF" and result.n_frames == 1
+    assert not plugin.services.limiter.check_and_acquire("123", "other", commit=False).allowed
+    assert not plugin.services.limiter.check_and_acquire("other", "456", commit=False).allowed
+    assert await plugin.handle_nailong("session", text="奶蛙 今天不存在的词") != IGNORED
+    assert send.emoji.await_count == 1
+    assert "没有符合" in send.text.await_args.args[0]
+    status = await plugin.handle_nailong("session", text="/奶龙状态")
+    assert status[0] and status[2] == 2
+    assert all(term in status[1] for term in ("奶龙", "奶蛙", "GIF", "静态", "本地", "缓存", "最近同步"))
+
+
+async def test_prefix_and_permissions(setup_plugin):
+    plugin, send, calls = await setup_plugin(trigger={"prefix": "+", "require_prefix": True, "naiwa_aliases": ["小蛙"]},
+                                             guard={"group_mode": "whitelist", "group_list": ["42"]})
+    for text in ("小蛙", "/小蛙", "+奶蛙", "我喜欢小蛙", "+小蛙开心", "聊天"):
+        assert await plugin.handle_nailong("chat", text=text, group_id="42", matched_groups={"alias": "小蛙"}) == IGNORED
+    assert await plugin.handle_nailong("chat", text="+小蛙", group_id="43") == IGNORED
+    assert await plugin.handle_nailong("chat", text="+小蛙", scope="group") == IGNORED
+    assert not calls and send.text.await_count == 0
+    groups = {"prefix": "+", "alias": "小蛙", "keyword": "开心"}
+    assert await plugin.handle_nailong("chat", matched_groups=groups, group_id=42) == (True, "", 2)
+    send.emoji.assert_awaited_once()
+
+
+@pytest.mark.parametrize("notify", [True, False])
+async def test_cooldowns_and_concurrent_requests(setup_plugin, notify):
+    plugin, send, _ = await setup_plugin(guard={"notify_on_cooldown": notify, "group_mode": "blacklist", "group_list": ["9"]},
+                                          trigger={"enable_tool": True})
+    assert await plugin.handle_nailong("room", text="奶龙", group_id="9") == IGNORED
+    tool = plugin.send_nailong_or_naiwa_meme
+    assert (await tool(stream_id="room", group_id="9"))["code"] == "PERMISSION_DENIED"
+    first, second = await asyncio.gather(*(plugin.handle_nailong("room", text="奶龙", group_id="1", user_id=user)
+                                           for user in ("alice", "bob")))
+    assert first == (True, "", 2) and second[0] and second[2] == 2
+    if notify:
+        assert "秒" in second[1]
+        send.text.assert_awaited_once_with(second[1], "room")
+    else:
+        assert second[1] == "" and not send.text.await_count
+    assert (await tool(chat_id="other", group_id="2", user_id="alice"))["code"] == "COOLDOWN"
+    assert send.emoji.await_count == 1
+
+
+@pytest.mark.parametrize("mode,emoji_result,fallback,method", [
+    ("emoji", True, True, "emoji"), ("emoji", False, True, "image"),
+    ("emoji", RuntimeError("failure"), True, "image"), ("image", False, False, "image"),
+])
+async def test_tool_result_and_send_modes(setup_plugin, mode, emoji_result, fallback, method):
+    plugin, send, _ = await setup_plugin(trigger={"enable_tool": True}, send={"mode": mode, "fallback_to_image": fallback})
+    if isinstance(emoji_result, Exception):
+        send.emoji.side_effect = emoji_result
+    else:
+        send.emoji.return_value = emoji_result
+    tool = plugin.send_nailong_or_naiwa_meme
+    assert (await tool("unknown", stream_id="here"))["code"] == "INVALID_ARGUMENT"
+    assert (await tool())["code"] == "NO_SESSION"
+    result = await tool("naiwa", "高兴", chat_id="here")
+    assert result["success"] and result["character"] == "naiwa" and result["entry_id"] == "frog-happy"
+    assert result["send_method"] == method and result["converted_to_gif"] and result["format"] == "gif"
+    assert result["title"] == "笑脸" and not result["fallback_random"] and result["message"]
+    assert send.emoji.await_count == int(mode == "emoji") and send.image.await_count == int(method == "image")
+    assert getattr(send, method).await_args.args[1] == "here"
+    if mode != method:
+        assert send.emoji.await_args == send.image.await_args
+    miss = await tool("naiwa", "不存在的词", message={"session_id": "session"})
+    assert miss["success"] and miss["fallback_random"] and miss["from_cache"]
+
+
+async def test_send_failure_does_not_charge(setup_plugin):
+    plugin, send, _ = await setup_plugin(send={"fallback_to_image": False}, trigger={"enable_tool": True})
+    send.emoji.return_value = False
+    kwargs = {"stream_id": "here", "group_id": "123", "user_id": "456"}
+    assert (await plugin.send_nailong_or_naiwa_meme("nailong", **kwargs))["code"] == "SEND_FAILED"
+    assert not plugin.services.selector._recent and not plugin.services.limiter._expires
+    send.image.assert_not_awaited()
+    send.emoji.return_value = True
+    assert await plugin.handle_nailong(text="奶龙", **kwargs) == (True, "", 2)
+    assert plugin.services.selector._recent and plugin.services.limiter._expires
+
+
+@pytest.mark.parametrize("failure", ["404", "timeout", "too_large", "html", "all"])
+async def test_retry_bad_candidates(setup_plugin, failure):
+    downloads = []
+
+    async def handler(request):
+        if request.url.host == "api.github.com":
+            return httpx.Response(200, json=tree("1.png", "2.png", "3.png", "4.png"))
+        downloads.append(request.url)
+        if len(downloads) > 1 and failure != "all":
+            return httpx.Response(200, content=png())
+        if failure == "timeout":
+            raise httpx.ReadTimeout("模拟超时")
+        if failure == "too_large":
+            return httpx.Response(200, headers={"Content-Length": str(6 * 1024**2)})
+        if failure == "html":
+            return httpx.Response(200, content=b"<html>not an image</html>")
+        return httpx.Response(404)
+
+    plugin, send, _ = await setup_plugin(handler, trigger={"enable_tool": True})
+    result = await plugin.send_nailong_or_naiwa_meme("nailong", stream_id="session")
+    assert len(set(downloads)) == len(downloads) == (3 if failure == "all" else 2)
+    if failure == "all":
+        assert result["code"] == "MEDIA_FAILED" and not send.emoji.await_count
+    else:
+        assert result["success"] and send.emoji.await_count == 1
+
+
+async def test_local_offline_and_disabled_tool(setup_plugin, tmp_path):
+    async def offline(request):
+        return httpx.Response(503)
+
+    local = tmp_path / "custom"
+    local.mkdir()
+    (local / "dragon.png").write_bytes(png())
+    plugin, send, calls = await setup_plugin(offline, sources={"local_nailong_dir": str(local)})
+    assert (await plugin.send_nailong_or_naiwa_meme(stream_id="abc"))["code"] == "PERMISSION_DENIED"
+    assert (await plugin.get_status())["sources"]["nailong"]["local_count"] == 1 and not calls
+    assert await plugin.handle_nailong("room", text="奶龙") == (True, "", 2)
+    assert send.emoji.await_count == 1
+    result = await plugin.refresh_index("nailong")
+    assert not result["success"] and result["sources"]["nailong"]["stale"]
+    assert all(request.url.host == "api.github.com" for request in calls)
+
+
+async def test_admin_endpoints_and_bounded_preview(setup_plugin):
+    raw = png(noisy=True)
+
+    async def handler(request):
+        if request.headers.get("range"):
+            return httpx.Response(206)
+        if "api.github.com" in str(request.url):
+            return httpx.Response(200, json=tree("big.png"))
+        return httpx.Response(200, content=raw)
+
+    plugin, send, calls = await setup_plugin(handler, network={"github_proxy_prefix": "https://example.org/"},
+                                             send={"convert_static_to_gif": False})
+    status = await plugin.get_status()
+    assert not calls and status["cache"]["max_entries"] == 200 and status["config"]["send_mode"] == "emoji"
+    assert not (await plugin.refresh_index("unknown"))["success"]
+    updated = await plugin.refresh_index("nailong")
+    assert updated["success"] and updated["elapsed_ms"] >= 0 and len(calls) == 1
+    assert updated["sources"]["nailong"]["static_count"] == 1
+    assert not updated["sources"]["naiwa"]["synced_at"]
+    draw = await plugin.test_draw("nailong")
+    assert draw["success"] and not draw["from_cache"] and draw["format"] == "png" and draw["size_bytes"] == len(raw)
+    assert len(json.dumps(draw).encode()) < 56000
+    prefix, encoded = draw["preview_data_url"].split(",")
+    assert prefix == "data:image/png;base64"
+    with Image.open(BytesIO(base64.b64decode(encoded, validate=True))) as preview:
+        assert max(preview.size) <= 420 and preview.format == "PNG"
+    assert (await plugin.test_draw("nailong"))["from_cache"]
+    assert not send.image.await_count and not send.emoji.await_count and not plugin.services.selector._recent
+    assert not plugin.services.limiter._expires
+    checks = (await plugin.check_connectivity())["results"]
+    assert len(checks) == 4 and all(item["ok"] for item in checks)
+    assert all(set(item) == {"name", "url", "ok", "status_code", "latency_ms", "error"} for item in checks)
+    cleared = await plugin.clear_cache()
+    assert cleared["released_bytes"] == len(raw) and cleared["cache"]["file_count"] == 0
+
+
+async def test_reload_while_downloading(setup_plugin):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(request):
+        if request.url.host == "api.github.com":
+            return httpx.Response(200, json=tree("dragon.png"))
+        started.set()
+        await release.wait()
+        return httpx.Response(200, content=png())
+
+    plugin, send, _ = await setup_plugin(handler)
+    old = plugin.services
+    await plugin.on_config_update("bot", {}, "1")
+    assert plugin.services is old and plugin.config_generation == 0
+    pending = asyncio.create_task(plugin.handle_nailong("chat", text="奶龙"))
+    await asyncio.wait_for(started.wait(), 2)
+    updated = plugin.get_default_config()
+    updated["send"]["mode"] = "image"
+    plugin.set_plugin_config(updated)
+    await asyncio.wait_for(plugin.on_config_update(CONFIG_RELOAD_SCOPE_SELF, updated, "2"), 2)
+    current = plugin.services
+    assert old.client._client.is_closed and current is not old and current.config.send.mode == "image"
+    release.set()
+    assert await pending == IGNORED
+    assert not send.emoji.await_count and not send.image.await_count and not send.text.await_count
+    assert not current.selector._recent and not current.limiter._expires and not (await current.cache.stats())["file_count"]
+    assert plugin.config_generation == 1
+    await plugin.on_unload()
+    assert current.client._client.is_closed and plugin.services is None
+    assert await plugin.handle_nailong("chat", text="奶蛙") == IGNORED
+
+
+async def test_reload_during_index_refresh(setup_plugin, tmp_path):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(request):
+        started.set()
+        await release.wait()
+        return httpx.Response(200, json=tree("old.png"))
+
+    plugin, send, _ = await setup_plugin(handler)
+    pending = asyncio.create_task(plugin.refresh_index("nailong"))
+    await asyncio.wait_for(started.wait(), 2)
+    settings = plugin.get_default_config()
+    settings["sources"]["nailong_branch"] = "new"
+    plugin.set_plugin_config(settings)
+    await asyncio.wait_for(plugin.on_config_update(CONFIG_RELOAD_SCOPE_SELF, settings, "3"), 2)
+    release.set()
+    assert (await pending)["code"] == "STALE"
+    assert not (tmp_path / "data/index/nailong_index.json").exists()
+    assert not (await plugin.get_status())["sources"]["nailong"]["total_count"]
+    send.emoji.assert_not_awaited()

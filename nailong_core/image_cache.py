@@ -58,6 +58,12 @@ class ImageCache:
         self._downloads = [asyncio.Lock() for _ in range(32)]
         self._generation = 0
         self._initialized = False
+        self._closed = False
+
+    async def close(self) -> None:
+        async with self._lock:
+            self._closed = True
+            self._generation += 1
 
     def _prune(self, inspect: bool = False) -> dict:
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -113,6 +119,8 @@ class ImageCache:
         path = self.directory / f"{digest}.img"
         async with self._downloads[int(digest[:2], 16) % len(self._downloads)]:
             async with self._lock:
+                if self._closed:
+                    raise RuntimeError("图片缓存已停用")
                 generation = self._generation
                 data = await asyncio.to_thread(self._lookup, path, max_bytes)
                 if data is not None:

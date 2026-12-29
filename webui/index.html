@@ -1,91 +1,183 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>奶龙奶蛙助手</title>
-  <style>
-    :root { color-scheme: light dark; font: 16px/1.6 system-ui, sans-serif; --line: #82948555; }
-    body { margin: 0; background: light-dark(#f6f8f3, #16231f); color: light-dark(#20342d, #eff6eb); }
-    main { max-width: 780px; margin: auto; padding: clamp(16px, 4vw, 48px); }
-    h1, h2, p { margin: 0 0 12px; } h1 { font-size: 1.65rem; } h2 { font-size: 1.1rem; }
-    section { padding: 20px; margin: 18px 0; border: 1px solid var(--line); border-radius: 16px; background: light-dark(white, #20352d); }
-    .row { display: flex; flex-wrap: wrap; gap: 10px; }
-    button, input, select { padding: 9px 14px; font: inherit; border-radius: 9px; border: 1px solid var(--line); min-width: 0; }
-    input { flex: 1 1 12rem; } button { background: #ffe08a; color: #3f3110; cursor: pointer; }
-    button:hover { background: #ffcf49; } button:disabled { opacity: .6; cursor: wait; }
-    #clear { color: light-dark(#a53623, #ffc8ba); background: transparent; }
-    output { display: block; margin-top: 14px; }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>奶龙奶蛙助手</title>
+<style>
+  :root { color-scheme:light dark; --ink:light-dark(#19372e,#edf7ee); --muted:light-dark(#586e68,#bbccc4); --line:light-dark(#dce5df,#38514b); --card:light-dark(#fff,#1b302a); --green:light-dark(#12694c,#87deb7); --soft:light-dark(#e7f5ed,#28463c); --warn:light-dark(#a04322,#ffb28f) }
+  * { box-sizing:border-box }
+  body { margin:0; font:15px/1.55 system-ui,sans-serif; background:light-dark(#f4f7f3,#10211c); color:var(--ink) }
+  main { margin:auto; max-width:1100px; padding:clamp(14px,3.5vw,42px) }
+  header,.row { display:flex; align-items:center; flex-wrap:wrap; gap:10px; justify-content:space-between }
+  h1,h2,p,figure { margin:0 } h1 { font-size:1.65rem } h2 { font-size:1.08rem }
+  header p,small,figcaption,#summary,.hint { color:var(--muted); font-size:.88rem }
+  .cards,.tools { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px }
+  .tools { grid-template-columns:1fr 1.2fr; margin-top:14px }
+  section,article { min-width:0; padding:18px; border-radius:17px; background:var(--card); border:1px solid var(--line) }
+  article:first-child { border-top:4px solid #e9b642 } article:nth-child(2) { border-top:4px solid #50b48c } article:last-child { border-top:4px solid #91aabf }
+  strong { display:block; font-size:1.65rem; font-variant-numeric:tabular-nums; margin:10px 0 2px }
+  #summary { margin:14px 0 } .hint { margin:10px 0 } .detail { margin:8px 0; min-height:44px }
+  .tag { color:var(--green); background:var(--soft); border-radius:20px; padding:3px 10px; font-size:.8rem }
+  .bad,#notice.bad { color:var(--warn) } p,td,small,figcaption { overflow-wrap:anywhere }
+  button,select,input { font:inherit; font-size:.9rem; border:1px solid var(--line); border-radius:9px; padding:8px 12px; background:var(--card); color:inherit; min-width:0 }
+  button { cursor:pointer; color:var(--green); font-weight:600 } button:hover { background:var(--soft) }
+  button.primary { background:#17664d; color:white; border-color:transparent } button.primary:hover { background:#0d503b }
+  button:disabled { cursor:wait; opacity:.6 } input { flex:1 1 120px; width:100% }
+  #notice { display:block; min-height:32px; color:var(--green); font-size:.92rem; margin:10px 0 }
+  #confirmation { margin-top:10px } #confirmation p { margin-bottom:8px }
+  figure { margin-top:14px; text-align:center } #frame { display:grid; place-items:center; background:var(--soft); min-height:190px; border-radius:12px; padding:12px }
+  img { max-width:100%; max-height:300px; object-fit:contain } figcaption { margin-top:10px }
+  table { width:100%; border-collapse:collapse; text-align:left; font-size:.88rem; font-variant-numeric:tabular-nums }
+  th,td { padding:10px 5px; border-bottom:1px solid var(--line) } th { color:var(--muted); font-weight:500 }
+  td:first-child { width:54% } td small { display:block; font-size:.75rem; word-break:break-all }
+  @media(max-width:820px){ .tools { grid-template-columns:1fr } .cards { grid-template-columns:repeat(2,minmax(0,1fr)) } article:last-child { grid-column:1/-1 } }
+  @media(max-width:540px){ .cards { grid-template-columns:1fr } article,section { padding:14px } h1 { font-size:1.3rem } .detail { min-height:0 } }
+</style>
 </head>
 <body>
-  <main>
-    <h1>奶龙奶蛙助手</h1>
-    <p>开发预览 · 目前可查看配置状态，图库操作尚未开放。</p>
+<main>
+  <header>
+    <div><h1>奶龙奶蛙助手</h1><p>图库与发送管理</p></div>
+    <div class="row"><button data-call="get_status">更新状态</button><button class="primary" data-call="refresh_index" data-source="all">刷新全部索引</button></div>
+  </header>
+  <output id="notice" aria-live="polite"></output>
+  <div class="cards">
+    <article id="nailong">
+      <div class="row"><h2>奶龙图库</h2><span class="tag">等待读取</span></div>
+      <strong>—</strong><p>动态图 · 静态图 · 本地</p><div class="detail"><small>尚未读取同步时间</small></div>
+      <button data-call="refresh_index" data-source="nailong">刷新奶龙</button>
+    </article>
+    <article id="naiwa">
+      <div class="row"><h2>奶蛙图库</h2><span class="tag">等待读取</span></div>
+      <strong>—</strong><p>动态图 · 静态图 · 本地</p><div class="detail"><small>尚未读取同步时间</small></div>
+      <button data-call="refresh_index" data-source="naiwa">刷新奶蛙</button>
+    </article>
+    <article id="cache">
+      <div class="row"><h2>下载缓存</h2><span class="tag">按需下载</span></div>
+      <strong>—</strong><p id="space">等待获取缓存占用</p><div class="detail"><small>按最近使用时间淘汰，不含本地原图。</small></div>
+      <button class="bad" id="clear">清空缓存</button>
+      <div id="confirmation" hidden><p>仅删除已下载的图片，确定继续？</p><button class="bad" data-call="clear_cache">确定清空</button> <button id="cancel">取消</button></div>
+    </article>
+  </div>
+  <p id="summary">发送与索引配置将在连接管理台后显示。</p>
+  <div class="tools">
     <section>
-      <h2>状态概览</h2>
-      <p id="summary" role="status">正在读取状态…</p>
-      <div class="row">
-        <button data-call="status">更新状态</button>
-        <button data-call="refresh">刷新索引</button>
-        <button data-call="probe">检测加速连通性</button>
-        <button id="clear">清空缓存</button>
-      </div>
-      <div id="approval" hidden>
-        <p>仅删除下载缓存，不影响本地图库。确定清空？</p>
-        <button data-call="clear_cache">确定清空</button>
-        <button id="cancel">取消</button>
-      </div>
+      <h2>测试抽图</h2><p class="hint">只显示首帧缩略图，不发消息，不占用冷却。</p>
+      <form class="row" id="draw">
+        <select id="character" aria-label="角色"><option value="random">随机角色</option><option value="nailong">奶龙</option><option value="naiwa">奶蛙</option></select>
+        <input id="keyword" aria-label="关键词或心情" maxlength="80" placeholder="关键词或心情，如开心">
+        <button class="primary" type="submit">抽一张</button>
+      </form>
+      <figure><div id="frame"><span class="hint">选择角色，试试今天的表情</span></div><figcaption id="metadata"></figcaption></figure>
     </section>
     <section>
-      <h2>测试抽图 · 不发送到聊天</h2>
-      <div class="row">
-        <select aria-label="角色" id="character">
-          <option value="random">随机角色</option><option value="nailong">奶龙</option><option value="naiwa">奶蛙</option>
-        </select>
-        <input id="keyword" aria-label="关键词或心情" placeholder="关键词或心情，如开心" maxlength="80">
-        <button data-call="preview">预览抽图</button>
-      </div>
+      <div class="row"><h2>GitHub 连通性</h2><button data-call="check_connectivity">开始检测</button></div>
+      <p class="hint">分别探测目录树和原始文件。配置加速前缀后会同时显示加速结果。</p>
+      <table><thead><tr><th>请求目标</th><th>结果</th><th>耗时</th></tr></thead><tbody id="checks"><tr><td colspan="3">尚未检测</td></tr></tbody></table>
     </section>
-    <output id="notice" aria-live="polite"></output>
-  </main>
-  <script>
-    const element = id => document.getElementById(id);
-    const summary = element('summary');
-    const notice = element('notice');
-    const buttons = document.querySelectorAll('button');
-    const state = value => value ? '已开启' : '已关闭';
-    async function request(name) {
-      buttons.forEach(button => button.disabled = true);
-      element('approval').hidden = true;
-      notice.textContent = '';
-      try {
-        if (!window.maibot) {
-          summary.textContent = '请在 MaiBot 管理台中打开此页，以读取插件状态。';
-          return;
-        }
-        await window.maibot.ready;
-        if (name === 'status') {
-          const data = await window.maibot.query('status', {});
-          if (!data.success) throw new Error();
-          summary.textContent = [data.loaded ? '已加载' : '未加载', '插件' + state(data.enabled),
-            '奶龙源' + state(data.nailong), '奶蛙源' + state(data.naiwa), '配置代次 ' + data.generation].join(' · ');
-        } else {
-          const args = name === 'preview' ? {character: element('character').value, keyword_or_mood: element('keyword').value.trim()} : {};
-          const data = await window.maibot.action(name, args);
-          notice.textContent = data.message || '操作暂不可用。';
-        }
-      } catch {
-        if (name === 'status') summary.textContent = '状态暂不可用。';
-        notice.textContent = '请求失败，请检查插件是否已加载后重试。';
-      } finally {
-        buttons.forEach(button => button.disabled = false);
-      }
+  </div>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const labels = {nailong:'奶龙', naiwa:'奶蛙'};
+const notice = byId('notice');
+const mb = bytes => (bytes / 1048576).toFixed(2) + ' MB';
+let busy = false;
+function renderStatus(data) {
+  for (const [key, item] of Object.entries(data.sources)) {
+    const card = byId(key);
+    card.querySelector('strong').textContent = item.total_count + ' 张';
+    card.querySelector('p').textContent = 'GIF ' + item.gif_count + ' · 静态 ' + item.static_count + ' · 本地 ' + item.local_count;
+    const badge = card.querySelector('.tag');
+    badge.textContent = !item.enabled ? '仅本地' : item.last_error ? '刷新失败' : item.stale ? '已过期' : item.synced_at ? '已同步' : '按需加载';
+    badge.classList.toggle('bad', Boolean(item.last_error || item.stale));
+    const stamp = item.synced_at ? new Date(item.synced_at * 1000).toLocaleString('zh-CN') : '未同步';
+    card.querySelector('small').textContent = '最近同步：' + stamp + (item.last_error ? ' · ' + item.last_error : '');
+  }
+  const cache = data.cache, config = data.config;
+  byId('cache').querySelector('strong').textContent = cache.file_count + ' / ' + cache.max_entries + ' 张';
+  byId('space').textContent = mb(cache.total_bytes) + ' / ' + cache.max_mb + ' MB';
+  byId('summary').textContent = [data.enabled ? '已启用' : '已停用', config.send_mode === 'emoji' ? '表情发送' : '图片发送',
+    config.only_gif ? '仅原生动图' : config.convert_static_to_gif ? '静态图转单帧 GIF' : '保留原格式',
+    config.enable_tool ? '模型工具已开启' : '模型工具已关闭', '单张上限 ' + config.max_file_size_mb + ' MB',
+    '索引有效期 ' + config.index_ttl_hours + ' 小时', config.accelerated ? '已配置加速' : '原站直连'].join(' · ');
+}
+function renderChecks(results) {
+  const body = byId('checks');
+  body.replaceChildren();
+  for (const result of results) {
+    const row = body.insertRow();
+    const target = row.insertCell();
+    const address = document.createElement('small');
+    address.textContent = result.url;
+    target.append(result.name, address);
+    const status = row.insertCell();
+    status.className = result.ok ? '' : 'bad';
+    status.textContent = (result.ok ? '通过 ' : '失败 ') + (result.status_code || result.error);
+    row.insertCell().textContent = result.latency_ms + ' ms';
+  }
+}
+function renderDraw(data) {
+  if (!data.preview_data_url.startsWith('data:image/png;base64,')) throw new Error();
+  const picture = new Image();
+  picture.src = data.preview_data_url;
+  picture.alt = data.title || '抽图预览';
+  byId('frame').replaceChildren(picture);
+  byId('metadata').textContent = [labels[data.character], data.title || data.entry_id, '发送格式 ' + data.format.toUpperCase(),
+    data.size_bytes + ' 字节', data.elapsed_ms + ' ms', data.origin === 'local' ? '本地图片' : data.from_cache ? '命中缓存' : '云端下载',
+    data.converted_to_gif ? '已转单帧 GIF' : '未转换', data.fallback_random ? '关键词未命中，已随机抽取' : ''].filter(Boolean).join(' · ');
+}
+async function request(name, args = {}) {
+  if (busy) return;
+  busy = true;
+  byId('confirmation').hidden = true;
+  document.querySelectorAll('button,input,select').forEach(control => control.disabled = true);
+  notice.className = '';
+  notice.textContent = '正在处理，请稍候…';
+  if (name === 'test_draw') {
+    byId('frame').textContent = '等待预览';
+    byId('metadata').textContent = '';
+  }
+  try {
+    if (!window.maibot) {
+      notice.textContent = '请在 MaiBot 管理台中打开本页，以连接插件。';
+      return;
     }
-    element('clear').onclick = () => element('approval').hidden = false;
-    element('cancel').onclick = () => element('approval').hidden = true;
-    document.querySelectorAll('[data-call]').forEach(button => button.onclick = () => request(button.dataset.call));
-    request('status');
-  </script>
+    await window.maibot.ready;
+    const data = name === 'get_status' ? await window.maibot.query(name, args) : await window.maibot.action(name, args);
+    if (data.sources) renderStatus(data);
+    if (!data.success) {
+      notice.className = 'bad';
+      notice.textContent = data.message || '操作未完成，请检查插件状态。';
+      return;
+    }
+    if (name === 'test_draw') renderDraw(data);
+    if (name === 'check_connectivity') renderChecks(data.results);
+    if (name === 'test_draw' || name === 'clear_cache') {
+      const status = await window.maibot.query('get_status', {});
+      if (status.success) renderStatus(status);
+    }
+    notice.textContent = data.message || ({get_status:'状态已更新',refresh_index:'索引已刷新，用时 ' + data.elapsed_ms + ' ms',
+      clear_cache:'已释放 ' + mb(data.released_bytes),check_connectivity:'检测完成，请查看各项结果。'})[name];
+  } catch {
+    notice.className = 'bad';
+    notice.textContent = '管理台请求失败，请检查插件状态后重试。';
+  } finally {
+    busy = false;
+    document.querySelectorAll('button,input,select').forEach(control => control.disabled = false);
+  }
+}
+byId('draw').onsubmit = event => {
+  event.preventDefault();
+  request('test_draw', {character:byId('character').value, keyword_or_mood:byId('keyword').value.trim()});
+};
+byId('clear').onclick = () => byId('confirmation').hidden = false;
+byId('cancel').onclick = () => byId('confirmation').hidden = true;
+document.querySelectorAll('[data-call]').forEach(button => {
+  button.onclick = () => request(button.dataset.call, button.dataset.source ? {source:button.dataset.source} : {});
+});
+request('get_status');
+</script>
 </body>
 </html>

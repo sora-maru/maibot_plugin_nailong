@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import tempfile
 import time
@@ -150,6 +151,12 @@ class IndexStore:
         self.max_bytes = config.sources.max_file_size_mb * 1024 * 1024
         self._locks = {name: asyncio.Lock() for name in ("nailong", "naiwa")}
         self._snapshots = {}
+        self._closed = False
+        self._writing = asyncio.Lock()
+
+    async def close(self) -> None:
+        async with self._writing:
+            self._closed = True
 
     def _read(self, path: Path, fingerprint: list) -> tuple[float, list[MemeEntry]]:
         try:
@@ -157,13 +164,15 @@ class IndexStore:
             if not isinstance(data, dict) or data["fingerprint"] != fingerprint:
                 return 0, []
             synced_at = float(data["synced_at"])
+            if not math.isfinite(synced_at) or synced_at <= 0 or synced_at > time.time() + 3600:
+                return 0, []
             entries = [MemeEntry.model_validate(row) for row in data["entries"]]
             for entry in entries:
                 if (entry.origin != "remote" or entry.source != fingerprint[0] or entry.size_bytes > self.max_bytes
                         or not _format(entry.path, entry.ext) or entry.is_gif != (entry.ext == "gif")):
                     return 0, []
             return synced_at, entries
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
             return 0, []
 
     async def _fetch(self, state: SourceSyncState) -> list[MemeEntry]:
@@ -186,7 +195,9 @@ class IndexStore:
                 if url == urls[-1]:
                     raise
 
-    async def get_entries(self, source: Source, *, force: bool = False) -> tuple[list[MemeEntry], SourceSyncState]:
+    async def get_entries(
+        self, source: Source, *, force: bool = False, offline: bool = False,
+    ) -> tuple[list[MemeEntry], SourceSyncState]:
         settings = self.config.sources
         repo = getattr(settings, f"{source}_repo")
         branch = getattr(settings, f"{source}_branch")
@@ -204,21 +215,29 @@ class IndexStore:
                     _, state.synced_at, remote, state.last_error = snapshot
                 age = time.time() - state.synced_at
                 expired = not state.synced_at or not 0 <= age < settings.index_ttl_hours * 3600
-                if (force or expired or state.last_error) and previous is snapshot:
+                if not offline and not self._closed and (force or expired or state.last_error) and previous is snapshot:
                     try:
                         fresh = await self._fetch(state)
                         timestamp = time.time()
                         payload = {"fingerprint": fingerprint, "synced_at": timestamp,
                                    "entries": [entry.model_dump(exclude_defaults=True) for entry in fresh]}
                         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
-                        await asyncio.to_thread(atomic_write, path, encoded)
+                        async with self._writing:
+                            if self._closed:
+                                raise RuntimeError("索引服务已停用")
+                            await asyncio.to_thread(atomic_write, path, encoded)
                         state.synced_at, remote, state.last_error = timestamp, fresh, ""
                     except (ValueError, OSError, httpx.HTTPError, httpx.InvalidURL) as exc:
                         state.last_error = f"索引刷新失败：{type(exc).__name__}"
-                state.stale = bool(state.last_error)
-                self._snapshots[source] = (fingerprint, state.synced_at, remote, state.last_error)
+                state.stale = bool(state.last_error or (state.synced_at and not 0 <= time.time() - state.synced_at < settings.index_ttl_hours * 3600))
+                if not offline or snapshot is None:
+                    self._snapshots[source] = (fingerprint, state.synced_at, remote, state.last_error)
         directory = getattr(settings, f"local_{source}_dir") or self.data_dir / "local" / source
-        local = await asyncio.to_thread(scan_local_dir, directory, source, self.max_bytes)
+        try:
+            local = await asyncio.to_thread(scan_local_dir, directory, source, self.max_bytes)
+        except (OSError, RuntimeError):
+            local = []
+            state.last_error = state.last_error or "本地目录不可用"
         entries = remote + local
         state.total_count = len(entries)
         state.local_count = len(local)

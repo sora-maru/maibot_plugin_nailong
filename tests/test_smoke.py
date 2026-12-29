@@ -120,7 +120,7 @@ def test_normalization_and_patterns():
     assert custom.fullmatch("+龙.") and not custom.fullmatch("+龙来") and not custom.fullmatch("奶蛙")
 
 
-def test_isolated_runner_and_webui(monkeypatch):
+def test_isolated_runner_and_webui(monkeypatch, tmp_path):
     spec = importlib.util.spec_from_file_location("isolated_nailong", ROOT / "plugin.py", submodule_search_locations=[str(ROOT)])
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
@@ -143,39 +143,44 @@ def test_isolated_runner_and_webui(monkeypatch):
         assert page["mode"] == "custom" and page["entry"] == "webui/index.html" and page["icon"] == "puzzle"
         html = (ROOT / page["entry"]).read_text(encoding="utf-8")
         assert "window.maibot.ready" in html and not re.search(r"\b(?:alert|confirm)\s*\(", html)
-        assert set(page["queries"]) == {"status"}
-        assert set(page["actions"]) == {"refresh", "preview", "probe", "clear_cache"}
+        assert set(page["queries"]) == {"get_status"}
+        assert set(page["actions"]) == {"refresh_index", "test_draw", "check_connectivity", "clear_cache"}
         bindings = page["queries"] | page["actions"]
         assert {binding["api"] for binding in bindings.values()} == set(registered) - {TOOL, "nailong"}
         for name, binding in bindings.items():
             api = registered[binding["api"]]
-            assert binding["api"] == "nailong_web_" + name
+            assert binding["api"] == name
             assert api["type"] == "API" and api["metadata"]["public"] is False
-        asyncio.run(exercise_lifecycle(plugin))
+        asyncio.run(exercise_lifecycle(plugin, tmp_path))
     finally:
-        sys.modules.pop(spec.name + ".config", None)
+        for name in list(sys.modules):
+            if name.startswith(spec.name + "."):
+                sys.modules.pop(name)
 
 
-async def exercise_lifecycle(plugin):
+async def exercise_lifecycle(plugin, tmp_path):
     send = SimpleNamespace(text=AsyncMock(return_value=True))
-    plugin._set_context(SimpleNamespace(send=send))
+    paths = SimpleNamespace(data_dir=tmp_path, runtime_dir=tmp_path)
+    plugin._set_context(SimpleNamespace(send=send, paths=paths))
     await plugin.on_load()
-    status = await plugin.nailong_web_status()
+    status = await plugin.get_status()
     assert status["loaded"] and status["generation"] == 0
     assert (await plugin.send_nailong_or_naiwa_meme())["code"] == "PERMISSION_DENIED"
     await plugin.on_config_update("bot", {}, "1")
     assert plugin.config_generation == 0
     updated = plugin.get_default_config()
     updated["trigger"]["enable_tool"] = True
+    updated["sources"].update(enable_nailong=False, enable_naiwa=False)
     updated["guard"].update(group_mode="whitelist", group_list=["123"])
     plugin.set_plugin_config(updated)
     await plugin.on_config_update(CONFIG_RELOAD_SCOPE_SELF, updated, "2")
     assert plugin.config_generation == 1
     assert (await plugin.send_nailong_or_naiwa_meme())["code"] == "NO_SESSION"
     for context in ({"stream_id": "one"}, {"chat_id": "two"}, {"message": {"session_id": "three"}}):
-        assert (await plugin.send_nailong_or_naiwa_meme(**context))["code"] == "NOT_READY"
-    for action in (plugin.nailong_web_preview, plugin.nailong_web_probe, plugin.nailong_web_refresh, plugin.nailong_web_clear_cache):
-        assert (await action())["code"] == "NOT_READY"
+        assert (await plugin.send_nailong_or_naiwa_meme(**context))["code"] == "NO_MATCH"
+    assert (await plugin.test_draw())["code"] == "NO_MATCH"
+    assert (await plugin.refresh_index())["success"]
+    assert (await plugin.clear_cache())["success"]
     assert not (await plugin.handle_nailong("chat", text="奶龙", group_id="456"))[0]
     send.text.assert_not_awaited()
     success, reply, level = await plugin.handle_nailong("chat", text="奶蛙状态", group_id="123")
@@ -188,6 +193,6 @@ async def exercise_lifecycle(plugin):
 
     send.text.side_effect = unload_during_send
     assert not (await plugin.handle_nailong("chat", text="奶蛙 开心"))[0]
-    assert not (await plugin.nailong_web_status())["loaded"] and plugin.config_generation == 2
+    assert not (await plugin.get_status())["loaded"] and plugin.config_generation == 2
     assert not (await plugin.handle_nailong("chat", text="奶龙"))[0]
     assert send.text.await_count == 2
