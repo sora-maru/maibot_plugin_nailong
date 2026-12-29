@@ -295,3 +295,129 @@ async def test_reload_during_index_refresh(setup_plugin, tmp_path):
     assert not (tmp_path / "data/index/nailong_index.json").exists()
     assert not (await plugin.get_status())["sources"]["nailong"]["total_count"]
     send.emoji.assert_not_awaited()
+
+
+async def test_structured_mention_and_stale_groups(setup_plugin):
+    plugin, send, _ = await setup_plugin(send={"fallback_random_on_miss": False})
+    text = "@机器人 奶蛙 开心"
+    groups = {"prefix": None, "alias": "奶蛙", "keyword": "开心"}
+    assert await plugin.handle_nailong("chat", text=text) == IGNORED
+    assert await plugin.handle_nailong("chat", text=text, matched_groups=groups) == (True, "", 2)
+    assert await plugin.handle_nailong("chat", text="奶蛙", matched_groups={"alias": "失效别名"}) == IGNORED
+    assert await plugin.handle_nailong("chat", text="奶龙状态 怎么样") == IGNORED
+    assert await plugin.handle_nailong("chat", text="@机器人 奶蛙状态", matched_groups={"status": "奶蛙状态"}) != IGNORED
+    send.emoji.assert_awaited_once()
+
+
+async def test_reload_carries_history_and_guard(setup_plugin):
+    plugin, send, _ = await setup_plugin()
+    assert await plugin.handle_nailong("room", text="奶龙", group_id="11", user_id="22") == (True, "", 2)
+    assert await plugin.handle_nailong("room", text="奶蛙") == (True, "", 2)
+    old = plugin.services
+    old.limiter._expires[("user", "expired")] = -1
+    config = plugin.get_default_config()
+    config["send"]["dedup_window_size"] = 1
+    config["network"]["cache_max_entries"] = 9
+    plugin.set_plugin_config(config)
+    await plugin.on_config_update(CONFIG_RELOAD_SCOPE_SELF, config, "4")
+    service = plugin.services
+    assert ("user", "expired") not in service.limiter._expires
+    assert list(service.selector._recent["room"]) == [old.selector._recent["room"][-1]]
+    assert service.selector._recent["room"].maxlen == 1
+    assert await plugin.handle_nailong("other", text="奶龙", user_id="22") == (True, "", 2)
+    assert await plugin.handle_nailong("room", text="奶龙", group_id="11") == (True, "", 2)
+    assert send.emoji.await_count == 2
+
+
+@pytest.mark.parametrize("action", ["refresh_index", "test_draw", "check_connectivity", "send_nailong_or_naiwa_meme", "handle_nailong"])
+async def test_end_to_end_deadline(setup_plugin, monkeypatch, action):
+    monkeypatch.setattr(module, "WEB_BUDGET", 0.08)
+    monkeypatch.setattr(module, "CHAT_BUDGET", 0.08)
+
+    async def slow(request):
+        await asyncio.sleep(0.05)
+        if request.url.host == "api.github.com":
+            return httpx.Response(200, json=tree("slow.png"))
+        await asyncio.sleep(10)
+
+    plugin, send, _ = await setup_plugin(slow, trigger={"enable_tool": True})
+    args = {"test_draw": {"character": "nailong"}, "handle_nailong": {"stream_id": "here", "text": "奶龙"},
+            "send_nailong_or_naiwa_meme": {"stream_id": "here", "character": "nailong"}}
+    result = await asyncio.wait_for(getattr(plugin, action)(**args.get(action, {})), 0.6)
+    if action == "handle_nailong":
+        assert result[0] and "超时" in result[1]
+    else:
+        assert result["code"] == "TIMEOUT" and "超时" in result["message"]
+    assert not send.emoji.await_count and not plugin.services.limiter._expires
+
+
+async def test_stream_closed_before_client_on_reload(setup_plugin, monkeypatch):
+    started = asyncio.Event()
+    events = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            started.set()
+            await asyncio.sleep(10)
+            yield png()
+
+        async def aclose(self):
+            await asyncio.sleep(0.01)
+            events.append("stream")
+
+    async def handler(request):
+        if request.url.host == "api.github.com":
+            return httpx.Response(200, json=tree("slow.png"))
+        return httpx.Response(200, stream=Stream())
+
+    monkeypatch.setattr(module, "DRAIN_SECONDS", 0.05)
+    plugin, send, _ = await setup_plugin(handler)
+    old = plugin.services.client
+    close = old.aclose
+
+    async def record_close():
+        events.append("client")
+        await close()
+
+    monkeypatch.setattr(old, "aclose", record_close)
+    pending = asyncio.create_task(plugin.test_draw("nailong"))
+    await asyncio.wait_for(started.wait(), 1)
+    await plugin.on_config_update(CONFIG_RELOAD_SCOPE_SELF, plugin.get_default_config(), "4")
+    assert events == ["stream", "client"] and (await pending)["code"] == "STALE"
+    assert not send.emoji.await_count
+
+
+async def test_rpc_limit_and_converted_expansion(setup_plugin, monkeypatch):
+    plugin, send, _ = await setup_plugin(sources={"max_file_size_mb": 1})
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "MAX_RPC_MEDIA_BYTES", 8)
+        assert not await plugin._send(plugin.services, b"123456789", "room")
+        send.emoji.assert_not_awaited()
+
+    async def expanded(*args):
+        return bytes(1024**2 + 1), True
+
+    monkeypatch.setattr("nailong_core.image_cache.maybe_convert_to_gif", expanded)
+    result = await plugin.test_draw("nailong")
+    assert result["format"] == "png" and not result["converted_to_gif"]
+
+
+async def test_offline_cached_choice_wins(setup_plugin):
+    failed = False
+
+    async def handler(request):
+        if failed:
+            return httpx.Response(503)
+        if request.url.host == "api.github.com":
+            return httpx.Response(200, json=tree("target.png", "1.png", "2.png", "3.png", "4.png"))
+        return httpx.Response(200, content=png())
+
+    plugin, send, calls = await setup_plugin(handler)
+    assert (await plugin.test_draw("nailong", "target"))["success"]
+    failed = True
+    assert not (await plugin.refresh_index("nailong"))["success"]
+    before = len(calls)
+    draw = await plugin.test_draw("nailong")
+    assert draw["success"] and draw["from_cache"] and len(calls) == before
+    assert await plugin.handle_nailong("room", text="奶龙") == (True, "", 2)
+    send.emoji.assert_awaited_once()

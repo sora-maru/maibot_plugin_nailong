@@ -2,6 +2,7 @@ import re
 from typing import Literal
 from urllib.parse import urlsplit
 
+import httpx
 from maibot_sdk import Field, PluginConfigBase
 from pydantic import ValidationInfo, field_validator, model_validator
 
@@ -14,7 +15,7 @@ class PluginSettings(PluginConfigBase):
 
     enabled: bool = Field(
         default=True, description="控制指令和模型工具是否可用。",
-        json_schema_extra={"label": "启用插件", "hint": "关闭后仍可查看管理页状态。"},
+        json_schema_extra={"label": "启用插件", "hint": "关闭后宿主将停用插件及其管理页。"},
     )
     config_version: str = Field(
         default="1.0.0", description="记录当前配置格式。",
@@ -88,7 +89,8 @@ class SendSettings(PluginConfigBase):
 
     mode: Literal["emoji", "image"] = Field(
         default="emoji", description="选择以表情或普通图片发送。",
-        json_schema_extra={"label": "发送方式", "hint": "默认使用表情，显示异常可改用图片。"},
+        json_schema_extra={"label": "发送方式", "hint": "默认使用表情，显示异常可改用图片。",
+                           "i18n": {"zh-CN": {"choice:emoji": "表情包（推荐）", "choice:image": "普通图片"}}},
     )
     fallback_to_image: bool = Field(
         default=True, description="表情发送明确失败后改发图片。",
@@ -151,7 +153,7 @@ class SourceSettings(PluginConfigBase):
         json_schema_extra={"label": "优先使用奶蛙修复版", "hint": "修复版不可用时重新检查原图。"},
     )
     max_file_size_mb: int = Field(
-        default=5, ge=1, le=50, description="限制索引候选和实际下载体积。",
+        default=5, ge=1, le=20, description="限制索引候选和实际下载体积。",
         json_schema_extra={"label": "单张体积上限（兆字节）", "hint": "过大的动图会被跳过。"},
     )
     index_ttl_hours: int = Field(
@@ -160,26 +162,30 @@ class SourceSettings(PluginConfigBase):
     )
     local_nailong_dir: str = Field(
         default="", description="追加用户提供的奶龙图片。",
-        json_schema_extra={"label": "本地奶龙目录", "hint": "留空禁用；云端不可用时可兜底。"},
+        json_schema_extra={"label": "本地奶龙目录", "hint": "留空时自动扫描插件数据目录下的默认本地图库（local/nailong）。"},
     )
     local_naiwa_dir: str = Field(
         default="", description="追加用户提供的奶蛙图片。",
-        json_schema_extra={"label": "本地奶蛙目录", "hint": "留空禁用；云端不可用时可兜底。"},
+        json_schema_extra={"label": "本地奶蛙目录", "hint": "留空时自动扫描插件数据目录下的默认本地图库（local/naiwa）。"},
     )
 
     @field_validator("nailong_repo", "naiwa_repo")
     @classmethod
     def normalize_repo(cls, value: str) -> str:
-        value = value.strip().strip("/").removesuffix(".git")
-        if not re.fullmatch(r"[\w-]+/[\w.-]+", value, re.ASCII) or value.split("/")[1] in {".", ".."}:
+        value = value.strip(" ").removesuffix(".git")
+        owner, _, repo = value.partition("/")
+        if (not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", owner)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", repo) or repo in {".", ".."}):
             raise ValueError("请填写所有者和仓库名，以斜杠分隔")
         return value
 
     @field_validator("nailong_branch", "naiwa_branch")
     @classmethod
     def normalize_branch(cls, value: str) -> str:
-        value = value.strip()
-        if ".." in value or not re.fullmatch(r"[\w-][\w.-]*(?:/[\w-][\w.-]*)*", value):
+        value = value.strip(" ")
+        if (value.startswith("-") or ".." in value or value.endswith(".")
+                or any(part.endswith(".lock") for part in value.split("/"))
+                or not re.fullmatch(r"[\w-][\w.-]*(?:/[\w-][\w.-]*)*", value)):
             raise ValueError("分支名不合法")
         return value
 
@@ -227,15 +233,21 @@ class NetworkSettings(PluginConfigBase):
     @field_validator("github_proxy_prefix", "http_proxy")
     @classmethod
     def normalize_endpoint(cls, value: str, info: ValidationInfo) -> str:
-        value = value.strip()
+        value = value.strip(" ")
         if not value:
             return ""
         try:
             parsed = urlsplit(value)
-            valid = parsed.scheme in {"http", "https"} and parsed.hostname and parsed.port != 0
-        except ValueError:
+            endpoint = httpx.URL(value)
+            valid = (parsed.scheme in {"http", "https"} and parsed.hostname and endpoint.host
+                     and parsed.port != 0 and not parsed.netloc.endswith(":") and parsed.netloc.count("@") <= 1
+                     and not re.search(r"[\s\\?#\x00-\x1f\x7f]|%(?![0-9a-fA-F]{2})", value))
+            if valid and ":" not in endpoint.host:
+                valid = all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                            for label in endpoint.raw_host.decode().rstrip(".").split("."))
+        except (ValueError, httpx.InvalidURL, UnicodeError):
             valid = False
-        if not valid or re.search(r"[\s\\?#]", value):
+        if not valid:
             raise ValueError("请输入有效的网页服务地址，不带查询或片段")
         if info.field_name == "github_proxy_prefix":
             if parsed.username is not None:
@@ -266,7 +278,9 @@ class GuardSettings(PluginConfigBase):
     )
     group_mode: Literal["off", "whitelist", "blacklist"] = Field(
         default="off", description="选择不限制、仅白名单或排除黑名单。",
-        json_schema_extra={"label": "群聊访问模式", "hint": "不影响私聊。"},
+        json_schema_extra={"label": "群聊访问模式", "hint": "不影响私聊。",
+                           "i18n": {"zh-CN": {"choice:off": "关闭限制", "choice:whitelist": "仅白名单群",
+                                              "choice:blacklist": "排除黑名单群"}}},
     )
     group_list: list[str] = Field(
         default_factory=list, description="设置访问规则使用的群号。",

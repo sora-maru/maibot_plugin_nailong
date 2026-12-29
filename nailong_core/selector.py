@@ -33,6 +33,11 @@ class MemeSelector:
         self.window = dedup_window_size
         self._recent = OrderedDict()
 
+    def inherit(self, previous: "MemeSelector") -> None:
+        if self.window:
+            self._recent = OrderedDict((stream, deque(recent, maxlen=self.window))
+                                       for stream, recent in previous._recent.items())
+
     @staticmethod
     def _key(entry: MemeEntry) -> tuple:
         return entry.source, entry.origin, entry.id

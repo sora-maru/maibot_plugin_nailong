@@ -1,6 +1,9 @@
 import asyncio
 import os
 import sys
+import threading
+from pathlib import Path
+from unittest.mock import AsyncMock
 from io import BytesIO
 
 import httpx
@@ -8,7 +11,8 @@ import pytest
 from PIL import Image
 
 from config import GuardSettings, NailongConfig
-from nailong_core.converter import convert_static_to_single_frame_gif, detect_image_format, maybe_convert_to_gif
+from nailong_core.converter import (InvalidMediaError, convert_static_to_single_frame_gif, detect_image_format,
+                                    maybe_convert_to_gif, verify_image_bytes)
 from nailong_core.image_cache import ImageCache, InvalidImageError
 from nailong_core.index_store import IndexStore, parse_nailong_tree, parse_naiwa_metadata, scan_local_dir
 from nailong_core.models import MemeEntry
@@ -374,3 +378,191 @@ def test_access_and_cooldowns():
     assert limiter.check_and_acquire("1", "alice").allowed and len(limiter._expires) == 2
     guard.group_cooldown_seconds = guard.user_cooldown_seconds = 0
     assert limiter.check_and_acquire("1", "alice").allowed
+
+
+@pytest.mark.parametrize("data", [b"GIF89a" + bytes(50), b"\x89PNG\r\n\x1a\n" + bytes(50), b"\xff\xd8\xffbad", b"BMbad"])
+def test_magic_alone_is_not_an_image(data):
+    with pytest.raises(InvalidMediaError):
+        verify_image_bytes(data)
+    assert verify_image_bytes(animation()) == "gif"
+
+
+@pytest.mark.asyncio
+async def test_corrupt_cache_is_refetched_and_bad_download_not_stored(tmp_path, client_factory):
+    cache = ImageCache(tmp_path)
+    bad = b"GIF89a" + bytes(20)
+    good = picture()
+    responses = iter([bad, good, good])
+    client = client_factory(lambda request: httpx.Response(200, content=next(responses)))
+    with pytest.raises(InvalidMediaError):
+        await cache.get_or_fetch(BASE, client, MAX)
+    assert not list(cache.directory.glob("*.img"))
+    assert await cache.get_or_fetch(BASE, client, MAX) == (good, False)
+    next(cache.directory.glob("*.img")).write_bytes(bad)
+    assert await cache.get_or_fetch(BASE, client, MAX) == (good, False)
+    assert await cache.get_or_fetch(BASE, client, MAX) == (good, True)
+
+
+@pytest.mark.asyncio
+async def test_restored_download_fallback_and_revision(tmp_path, client_factory):
+    paths = []
+
+    def handler(request):
+        paths.append(request.url.path)
+        return httpx.Response(404) if request.url.path.endswith("fixed.png") else httpx.Response(200, content=picture())
+
+    cache = ImageCache(tmp_path)
+    client = client_factory(handler)
+    fixed = {"file": "fixed.png", "format": "png", "bytes": 111, "sha256": "rev1"}
+    sample = asset(restoredCopy=fixed, sha256="rev2")
+    entry, = parse_naiwa_metadata({"assets": [sample]}, MAX)
+    assert entry.revision == "rev1" and entry.fallback_revision == "rev2"
+    assert entry.fallback_path == sample["file"] and entry.fallback_size == sample["bytes"]
+    result = await cache.prepare(entry, NailongConfig(), client)
+    assert result.entry.id == entry.id and not result.from_cache and paths[1].endswith(sample["file"])
+    assert (await cache.prepare(entry, NailongConfig(), client)).from_cache
+    changed = entry.model_copy(update={"fallback_revision": "rev3"})
+    assert not (await cache.prepare(changed, NailongConfig(), client)).from_cache
+    oversized, = parse_naiwa_metadata({"assets": [sample | {"bytes": MAX + 1}]}, MAX)
+    assert not oversized.fallback_path and not oversized.fallback_size
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["naiwa", "nailong"])
+async def test_reject_filtered_refresh_and_backoff(tmp_path, client_factory, source):
+    healthy = {"assets": [asset()]} if source == "naiwa" else {"tree": [blob()]}
+    broken = {"assets": [asset(type="video")]} if source == "naiwa" else {"tree": [blob(size=0)]}
+    replies = iter([healthy, broken, healthy])
+    store = IndexStore(tmp_path, NailongConfig(), client_factory(lambda request: httpx.Response(200, json=next(replies))))
+    records, first = await store.get_entries(source)
+    path = tmp_path / "index" / f"{source}_index.json"
+    original = path.read_bytes()
+    for force in (True, False, False):
+        cached, state = await store.get_entries(source, force=force)
+        assert cached == records and state.stale and state.synced_at == first.synced_at
+        assert "不合规" in state.last_error and path.read_bytes() == original
+    assert not (await store.get_entries(source, force=True))[1].stale
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry,delay", [("10", 60), ("120", 120), ("5000", 300)])
+async def test_backoff_retry_after(tmp_path, monkeypatch, client_factory, retry, delay):
+    now = [50.0]
+    clock = type("Clock", (), {"time": staticmethod(lambda: 1000), "monotonic": staticmethod(lambda: now[0])})
+    monkeypatch.setattr("nailong_core.index_store.time", clock)
+    responses = iter([httpx.Response(429, headers={"Retry-After": retry}), httpx.Response(200, json={"tree": [blob()]})])
+    store = IndexStore(tmp_path, NailongConfig(), client_factory(lambda request: next(responses)))
+    assert (await store.get_entries("nailong"))[1].stale
+    now[0] += delay - 1
+    assert (await store.get_entries("nailong"))[1].stale
+    now[0] += 1
+    assert not (await store.get_entries("nailong"))[1].stale
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["index", "store", "clear", "prune"])
+async def test_cancelled_disk_work_remains_locked(tmp_path, client_factory, monkeypatch, operation):
+    client = client_factory(lambda request: httpx.Response(200, json={"tree": [blob()]})
+                            if request.url.host == "api.github.com" else httpx.Response(200, content=picture()))
+    started, release = threading.Event(), threading.Event()
+    service = IndexStore(tmp_path, NailongConfig(), client) if operation == "index" else ImageCache(tmp_path)
+
+    def blocking(*args, **kwargs):
+        started.set()
+        assert release.wait(3)
+        return original(*args, **kwargs)
+
+    if operation == "index":
+        import nailong_core.index_store as index_module
+        original = index_module.atomic_write
+        monkeypatch.setattr(index_module, "atomic_write", blocking)
+        work = service.get_entries("nailong")
+    else:
+        method = "_" + operation
+        original = getattr(service, method)
+        monkeypatch.setattr(service, method, blocking)
+        if operation == "store":
+            work = service.get_or_fetch(BASE, client, MAX)
+        elif operation == "clear":
+            work = service.clear()
+        else:
+            work = service.stats()
+    task = asyncio.create_task(work)
+    assert await asyncio.to_thread(started.wait, 1)
+    task.cancel()
+    closing = asyncio.create_task(service.close())
+    await asyncio.sleep(0.02)
+    task.cancel()
+    await asyncio.sleep(0.02)
+    try:
+        assert not task.done() and not closing.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await closing
+
+
+@pytest.mark.asyncio
+async def test_cache_errors_are_nonfatal(tmp_path, monkeypatch, caplog):
+    cache = ImageCache(tmp_path, cache_max_entries=1)
+    raw = picture()
+    client = AsyncMock()
+    client.download_bytes.return_value = raw
+    attempts = []
+
+    def deny(*args):
+        attempts.append(args)
+        raise PermissionError("占用")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("nailong_core.image_cache.atomic_write", deny)
+        assert await cache.get_or_fetch(BASE, client, MAX) == (raw, False)
+        assert len(attempts) == 3 and not (await cache.stats())["file_count"]
+    assert await cache.get_or_fetch(BASE, client, MAX) == (raw, False)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "utime", deny)
+        assert await cache.get_or_fetch(BASE, client, MAX) == (raw, True)
+    with monkeypatch.context() as patch:
+        unlink = Path.unlink
+        patch.setattr(Path, "unlink", lambda path, **kwargs: deny(path) if path.suffix == ".img" else unlink(path, **kwargs))
+        assert await cache.get_or_fetch(BASE + "other", client, MAX) == (raw, False)
+        stats = await cache.stats()
+        assert stats["file_count"] == 2 and stats["total_bytes"] == 2 * len(raw)
+    assert (await cache.stats())["file_count"] == 1 and "缓存操作失败" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stale_source_prefers_cached_original(tmp_path, client_factory):
+    config = NailongConfig()
+    cache = ImageCache(tmp_path)
+    requests = []
+
+    def handler(request):
+        requests.append(request.url.path)
+        return httpx.Response(200, content=picture())
+
+    client = client_factory(handler)
+    sample = asset(restoredCopy={"file": "fixed.png", "format": "png", "bytes": 120})
+    original, = parse_naiwa_metadata({"assets": [sample]}, MAX, False)
+    restored, = parse_naiwa_metadata({"assets": [sample]}, MAX)
+    await cache.prepare(original, config, client)
+    remote = parse_nailong_tree({"tree": [blob(f"gif/{number}.gif") for number in range(5)]}, MAX)
+    choices = await cache.prioritize(remote + [restored], config, degraded=True)
+    assert choices[0] == restored
+    assert (await cache.prepare(choices[0], config, client)).from_cache
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_index_timeout_falls_back_before_outer_deadline(tmp_path, client_factory):
+    async def slow(request):
+        await asyncio.sleep(5)
+
+    directory = tmp_path / "local/nailong"
+    directory.mkdir(parents=True)
+    (directory / "local.png").write_bytes(picture())
+    store = IndexStore(tmp_path, NailongConfig(), client_factory(slow))
+    entries, state = await store.get_entries("nailong", fetch_budget=0.02)
+    assert state.stale and "超时" in state.last_error and entries[0].origin == "local"
+    assert (await asyncio.wait_for(store.get_entries("nailong"), 1))[0] == entries

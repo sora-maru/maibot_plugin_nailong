@@ -14,7 +14,8 @@ import tomllib
 import types
 import typing
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
+from types import SimpleNamespace
 
 
 def package(name: str, path: Path) -> types.ModuleType:
@@ -22,6 +23,86 @@ def package(name: str, path: Path) -> types.ModuleType:
     module.__path__ = [str(path)]
     sys.modules[name] = module
     return module
+
+
+def source_nodes(path: Path):
+    return ast.parse(path.read_text(encoding="utf-8")).body
+
+
+def execute(nodes, path, namespace):
+    tree = ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[]))
+    exec(compile(tree, str(path), "exec"), namespace)
+
+
+async def check_commands(host: Path, version: str, plugin_id: str, meta, command) -> str:
+    runtime = host / "src/plugin_runtime"
+    source = host
+    if not (source / "src/chat/message_receive/message.py").is_file():
+        source = host.parent / f"pa-host-{version}"
+        assert tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"] == version
+    message_path = source / "src/chat/message_receive/message.py"
+    web_path = source / "src/webui/routers/plugin/webui_extensions.py"
+    web = web_path.read_text(encoding="utf-8")
+    assert "timeout_ms=10000" in web and "timeout=11" in web
+    assert "MAX_FRAME_SIZE = 32 * 1024 * 1024" in (runtime / "transport/base.py").read_text(encoding="utf-8")
+    package("src.plugin_runtime.host", runtime / "host")
+    tooling = types.ModuleType("src.core.tooling")
+    tooling.normalize_tool_description = MagicMock()
+    sys.modules[tooling.__name__] = tooling
+    reply = types.ModuleType("src.plugin_runtime.host.reply_extension_schema")
+    reply.validate_parameter_schema = MagicMock()
+    sys.modules[reply.__name__] = reply
+    registry = importlib.import_module("src.plugin_runtime.host.component_registry").ComponentRegistry()
+    assert registry.register_component(command.name, command.component_type, plugin_id, dict(command.metadata))
+    supervisor = SimpleNamespace(component_registry=registry, invoke_plugin=AsyncMock(
+        return_value=SimpleNamespace(payload={"success": True, "result": (True, "", 2)})))
+    manager = SimpleNamespace(supervisors=[supervisor])
+    timeout = importlib.import_module("src.plugin_runtime.host.component_timeout")
+    namespace = {
+        **vars(typing), "AtComponent": type("AtComponent", (SimpleNamespace,), {}),
+        "TextComponent": type("TextComponent", (SimpleNamespace,), {}),
+        "CommandInfo": SimpleNamespace, "CommandExecutor": typing.Callable,
+        "resolve_component_rpc_timeout_ms": timeout.resolve_component_rpc_timeout_ms,
+        "can_use_plugin": lambda *args, **kwargs: True, "is_local_operator": lambda *args: False,
+        "PluginMessageUtils": SimpleNamespace(_session_message_to_dict=lambda message, **kwargs: {
+            "session_id": message.session_id, "processed_plain_text": message.processed_plain_text,
+        }),
+    }
+    command_text = next(node for node in source_nodes(message_path) if isinstance(node, ast.FunctionDef)
+                        and node.name == "get_command_text")
+    execute([command_text], message_path, namespace)
+    query_path = runtime / "component_query.py"
+    query_class = next(node for node in source_nodes(query_path) if isinstance(node, ast.ClassDef)
+                       and node.name == "ComponentQueryService")
+    methods = {"_iter_supervisors", "_build_command_info", "_build_command_executor", "find_command_by_text"}
+    query_class.body = [node for node in query_class.body if isinstance(node, ast.FunctionDef) and node.name in methods]
+    execute([query_class], query_path, namespace)
+    query = namespace["ComponentQueryService"]()
+    query._get_runtime_manager = lambda: manager
+    assert query.find_command_by_text("奶龙状态")
+    assert query.find_command_by_text("奶龙状态 怎么样") is None
+    assert query.find_command_by_text("/奶蛙状态 开心") is None
+    at = namespace["AtComponent"](target_user_id="bot", target_user_cardname="机器人", target_user_nickname="")
+    info = SimpleNamespace(user_info=SimpleNamespace(user_id="123"), group_info=SimpleNamespace(group_id="456"),
+                           additional_config={})
+    message = SimpleNamespace(processed_plain_text="@机器人 奶蛙 开心", raw_message=SimpleNamespace(components=[at]),
+                              session_id="chat", account_id="bot", platform="qq", message_info=info)
+    text = namespace["get_command_text"](message)
+    assert text == "奶蛙 开心"
+    executor, groups, info = query.find_command_by_text(text)
+    assert info.name == "nailong" and groups["alias"] == "奶蛙" and groups["keyword"] == "开心"
+    await executor(message=message, matched_groups=groups)
+    call = supervisor.invoke_plugin.await_args.kwargs
+    assert call["method"] == "plugin.invoke_command" and call["component_name"] == "nailong"
+    args = call["args"]
+    assert args["text"] == message.processed_plain_text and args["matched_groups"] == groups
+    assert (args["stream_id"], args["group_id"], args["user_id"]) == ("chat", "456", "123")
+    module = sys.modules[meta.module_name]
+    match = module._command_match(meta.instance.config.trigger, args["matched_groups"], args)
+    assert match["alias"] == "奶蛙" and match["keyword"] == "开心"
+    at.target_user_id = "other"
+    assert query.find_command_by_text(namespace["get_command_text"](message)) is None
+    return source.name
 
 
 def check_contract(host: Path, root: Path) -> dict:
@@ -124,11 +205,14 @@ def check_contract(host: Path, root: Path) -> dict:
         assert binding.api == name
         component = by_name[name]
         assert component["type"] == "API" and component["metadata"]["public"] is False
+    command = next(component for component in registration.components if component.name == "nailong")
+    message_source = asyncio.run(check_commands(host, source_version, parsed.id, meta, command))
     loader.purge_plugin_modules(parsed.id, str(root))
     assert not any(name == meta.module_name or name.startswith(meta.module_name + ".") for name in sys.modules)
     assert sys.path == before
     return {"host": source_version, "sdk": sdk_version, "components": len(components), "capabilities": 3,
-            "result": "清单、隔离加载、WebUI、权限与 Runner 注册通过"}
+            "真实 Host 注册契约": "隔离加载、WebUI、权限与 Runner 注册通过",
+            "运行链路": "结构化提及、正则、执行参数与插件解析通过", "消息及路由源码": message_source}
 
 
 def main():
@@ -146,6 +230,10 @@ def main():
         "maibot-host-v1.4.7", "maibot-host-v1.4.10", "battlenet-host-1.5.0",
     )]
     sdks = [args.sdk] if args.sdk else [args.work / f"maibot-sdk-v{version}" for version in ("2.23.0", "2.24.0")]
+    print("清单版本边界：1.4.7 应拒绝；1.4.8 仅校验清单。Host 1.5.0 官方要求 SDK >=2.24.0；"
+          "搭配 2.23.0 仅作源码交叉检查，不代表官方支持。", flush=True)
+    print("运行链路验证范围：真实 ComponentRegistry 和 ComponentQueryService 命令方法，模拟消息、权限和 RPC，"
+          "不含在线 QQ 及完整宿主进程。", flush=True)
     for host in hosts:
         for sdk in sdks:
             env = dict(os.environ, PYTHONPATH=str(sdk.resolve()), MAIBOT_PLUGIN_SDK_PATH=str(sdk.resolve()),

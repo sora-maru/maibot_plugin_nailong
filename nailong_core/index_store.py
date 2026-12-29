@@ -6,11 +6,13 @@ import math
 import os
 import tempfile
 import time
+from email.utils import parsedate_to_datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 import httpx
 
+from .disk import finish_thread
 from .models import MemeEntry, Source, SourceSyncState
 from .network import AsyncHttpClient, build_raw_url, build_trees_api_url
 
@@ -91,6 +93,7 @@ def parse_naiwa_metadata(payload: dict, max_bytes: int, prefer_restored: bool = 
             chosen = restored
         if not _valid_size(chosen.get("bytes"), max_bytes):
             continue
+        fallback = chosen is not asset and _valid_size(asset.get("bytes"), max_bytes)
         ext = _format(chosen["file"], chosen["format"])
         title, description, mood, series, tags = (
             _words(asset.get(key)) for key in ("title", "description", "mood", "series", "tags")
@@ -99,6 +102,9 @@ def parse_naiwa_metadata(payload: dict, max_bytes: int, prefer_restored: bool = 
         records.append(MemeEntry(
             id=str(asset.get("stableID") or path), source="naiwa", origin="remote", path=chosen["file"],
             ext=ext, is_gif=ext == "gif", size_bytes=chosen["bytes"], title=" ".join(title),
+            revision=str(chosen.get("sha256") or ""), fallback_path=path if fallback else "",
+            fallback_size=asset["bytes"] if fallback else 0,
+            fallback_revision=str(asset.get("sha256") or "") if fallback else "",
             mood=" ".join(mood), series=" ".join(series), tags=tags, search_text=" ".join(dict.fromkeys(terms)),
         ))
     return records
@@ -143,6 +149,21 @@ def atomic_write(path: Path, data: bytes) -> None:
         temporary.unlink(missing_ok=True)
 
 
+class EmptyIndexError(ValueError):
+    pass
+
+
+def _retry_seconds(error: Exception) -> float:
+    if isinstance(error, httpx.HTTPStatusError):
+        header = error.response.headers.get("Retry-After", "")
+        try:
+            seconds = int(header) if header.isdigit() else parsedate_to_datetime(header).timestamp() - time.time()
+            return max(60, min(300, seconds))
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+    return 60
+
+
 class IndexStore:
     def __init__(self, data_dir: Path, config: NailongConfig, client: AsyncHttpClient):
         self.data_dir = Path(data_dir)
@@ -151,6 +172,7 @@ class IndexStore:
         self.max_bytes = config.sources.max_file_size_mb * 1024 * 1024
         self._locks = {name: asyncio.Lock() for name in ("nailong", "naiwa")}
         self._snapshots = {}
+        self._retry_at = {}
         self._closed = False
         self._writing = asyncio.Lock()
 
@@ -169,13 +191,15 @@ class IndexStore:
             entries = [MemeEntry.model_validate(row) for row in data["entries"]]
             for entry in entries:
                 if (entry.origin != "remote" or entry.source != fingerprint[0] or entry.size_bytes > self.max_bytes
+                        or (entry.fallback_path and (not _format(entry.fallback_path)
+                            or not _valid_size(entry.fallback_size, self.max_bytes)))
                         or not _format(entry.path, entry.ext) or entry.is_gif != (entry.ext == "gif")):
                     return 0, []
             return synced_at, entries
         except (OSError, ValueError, KeyError, TypeError, OverflowError):
             return 0, []
 
-    async def _fetch(self, state: SourceSyncState) -> list[MemeEntry]:
+    async def _fetch(self, state: SourceSyncState, has_previous: bool) -> list[MemeEntry]:
         network = self.config.network
         urls = []
         for prefix in (network.github_proxy_prefix, ""):
@@ -189,14 +213,19 @@ class IndexStore:
                 if state.source == "nailong":
                     if data.get("truncated"):
                         raise ValueError("目录树不完整")
-                    return parse_nailong_tree(data, self.max_bytes)
-                return parse_naiwa_metadata(data, self.max_bytes, self.config.sources.prefer_restored)
+                    records = parse_nailong_tree(data, self.max_bytes)
+                else:
+                    records = parse_naiwa_metadata(data, self.max_bytes, self.config.sources.prefer_restored)
+                if has_previous and not records:
+                    reason = "所有条目均不合规" if data.get("tree") or data.get("assets") else "上游列表为空"
+                    raise EmptyIndexError(reason + "，已保留旧索引")
+                return records
             except (httpx.HTTPError, httpx.InvalidURL, ValueError):
                 if url == urls[-1]:
                     raise
 
     async def get_entries(
-        self, source: Source, *, force: bool = False, offline: bool = False,
+        self, source: Source, *, force: bool = False, offline: bool = False, fetch_budget: float | None = None,
     ) -> tuple[list[MemeEntry], SourceSyncState]:
         settings = self.config.sources
         repo = getattr(settings, f"{source}_repo")
@@ -204,6 +233,7 @@ class IndexStore:
         state = SourceSyncState(source, repo=repo, branch=branch)
         path = self.data_dir / "index" / f"{source}_index.json"
         fingerprint = [source, repo, branch, self.max_bytes, settings.prefer_restored, 1]
+        key = tuple(fingerprint)
         remote = []
         previous = self._snapshots.get(source)
         async with self._locks[source]:
@@ -215,9 +245,12 @@ class IndexStore:
                     _, state.synced_at, remote, state.last_error = snapshot
                 age = time.time() - state.synced_at
                 expired = not state.synced_at or not 0 <= age < settings.index_ttl_hours * 3600
-                if not offline and not self._closed and (force or expired or state.last_error) and previous is snapshot:
+                retry_due = time.monotonic() >= self._retry_at.get(key, 0)
+                needs_refresh = force or (retry_due and (expired or state.last_error))
+                if not offline and not self._closed and needs_refresh and previous is snapshot:
                     try:
-                        fresh = await self._fetch(state)
+                        async with asyncio.timeout(fetch_budget):
+                            fresh = await self._fetch(state, bool(remote))
                         timestamp = time.time()
                         payload = {"fingerprint": fingerprint, "synced_at": timestamp,
                                    "entries": [entry.model_dump(exclude_defaults=True) for entry in fresh]}
@@ -225,10 +258,17 @@ class IndexStore:
                         async with self._writing:
                             if self._closed:
                                 raise RuntimeError("索引服务已停用")
-                            await asyncio.to_thread(atomic_write, path, encoded)
+                            await finish_thread(atomic_write, path, encoded)
+                        self._retry_at.pop(key, None)
                         state.synced_at, remote, state.last_error = timestamp, fresh, ""
                     except (ValueError, OSError, httpx.HTTPError, httpx.InvalidURL) as exc:
-                        state.last_error = f"索引刷新失败：{type(exc).__name__}"
+                        self._retry_at[key] = time.monotonic() + _retry_seconds(exc)
+                        if isinstance(exc, EmptyIndexError):
+                            state.last_error = str(exc)
+                        elif isinstance(exc, TimeoutError):
+                            state.last_error = "索引刷新超时，已保留可用图库"
+                        else:
+                            state.last_error = f"索引刷新失败：{type(exc).__name__}"
                 state.stale = bool(state.last_error or (state.synced_at and not 0 <= time.time() - state.synced_at < settings.index_ttl_hours * 3600))
                 if not offline or snapshot is None:
                     self._snapshots[source] = (fingerprint, state.synced_at, remote, state.last_error)

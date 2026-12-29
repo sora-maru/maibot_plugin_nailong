@@ -23,6 +23,9 @@ class MemeEntry(BaseModel):
     tags: list[str] = Field(default_factory=list)
     search_text: str = ""
     revision: str = ""
+    fallback_path: str = ""
+    fallback_size: int = 0
+    fallback_revision: str = ""
 
 
 @dataclass(slots=True)

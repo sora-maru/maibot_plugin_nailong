@@ -5,6 +5,7 @@ import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal, get_args, get_origin
 from unittest.mock import AsyncMock
 
 import pytest
@@ -63,6 +64,9 @@ def test_defaults_and_chinese_schema():
     sections = plugin.get_webui_config_schema()["sections"]
     assert list(sections) == ["plugin", "trigger", "send", "sources", "network", "guard"]
     assert sections["plugin"]["fields"]["config_version"]["disabled"] is True
+    assert "停用插件及其管理页" in sections["plugin"]["fields"]["enabled"]["hint"]
+    for source in ("nailong", "naiwa"):
+        assert f"local/{source}" in sections["sources"]["fields"][f"local_{source}_dir"]["hint"]
     for order, (key, section) in enumerate(sections.items()):
         root_field = NailongConfig.model_fields[key]
         model = root_field.annotation
@@ -73,11 +77,22 @@ def test_defaults_and_chinese_schema():
         for field in (root_field, *model.model_fields.values()):
             assert HAN.search(field.description)
             assert HAN.search(field.json_schema_extra["label"]) and HAN.search(field.json_schema_extra["hint"])
+        for name, definition in model.model_fields.items():
+            if get_origin(definition.annotation) is Literal:
+                labels = definition.json_schema_extra["i18n"]["zh-CN"]
+                for choice in get_args(definition.annotation):
+                    assert HAN.search(labels["choice:" + choice])
+                assert section["fields"][name]["i18n"]["zh-CN"] == labels
         for field in section["fields"].values():
             assert all(HAN.search(field[attr]) for attr in ("label", "hint", "description"))
 
 
 @pytest.mark.parametrize("invalid", [
+    {"sources": {"max_file_size_mb": 21}},
+    *({"sources": {"nailong_repo": repo}} for repo in ("-a/b", "a-/b", "a_b/c", "a/..", "a/!", "a" * 40 + "/a")),
+    *({"sources": {"naiwa_branch": ref}} for ref in ("main.", "main.lock", "a.lock/b", "a//b", "a\tb", "abc\n", "-x")),
+    *({"network": {field: address}} for field in ("http_proxy", "github_proxy_prefix")
+      for address in ("https://a:0", "http://a:", "http://a:99999", "https://a:bad", "http://a..b", "http://[bad]", "http://a\n")),
     {"trigger": {"prefix": " "}}, {"trigger": {"naiwa_aliases": ["奶龙"]}},
     {"trigger": {"random_aliases": []}}, {"send": {"mode": "video"}},
     {"send": {"static_gif_max_side": 0}}, {"send": {"dedup_window_size": -1}},
@@ -113,6 +128,7 @@ def test_normalization_and_patterns():
         assert default.fullmatch(alias) and default.fullmatch("/" + alias)
     assert default.fullmatch("奶蛙 开心")["keyword"] == "开心"
     assert not default.fullmatch("我喜欢奶蛙")
+    assert not default.fullmatch("奶龙状态 怎么样") and not default.fullmatch("/奶蛙状态 开心")
     settings = plugin.get_default_config()
     settings["trigger"].update(prefix=" + ", require_prefix=True, nailong_aliases=["龙."])
     plugin.set_plugin_config(settings)

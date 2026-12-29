@@ -20,6 +20,28 @@ def detect_image_format(data: bytes) -> str | None:
     return None
 
 
+class InvalidMediaError(ValueError):
+    pass
+
+
+def verify_image_bytes(data: bytes) -> str:
+    fmt = detect_image_format(data)
+    if not fmt:
+        raise InvalidMediaError("未识别到图片文件头")
+    try:
+        from PIL import Image
+
+        with Image.open(BytesIO(data)) as image:
+            if image.format.lower() != fmt:
+                raise InvalidMediaError("图片格式与文件头不一致")
+            image.verify()
+        with Image.open(BytesIO(data)) as image:
+            image.load()
+    except Exception as exc:
+        raise InvalidMediaError("图片损坏或无法解码") from exc
+    return fmt
+
+
 def is_animated_gif(data: bytes) -> bool:
     if detect_image_format(data) != "gif":
         return False

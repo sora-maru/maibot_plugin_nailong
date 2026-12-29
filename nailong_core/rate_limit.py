@@ -17,6 +17,10 @@ class AccessAndRateLimiter:
         self._expires = {}
         self._next_cleanup = 0
 
+    def inherit(self, previous: "AccessAndRateLimiter") -> None:
+        now = self._clock()
+        self._expires = {key: expiry for key, expiry in previous._expires.items() if expiry > now}
+
     def allows_group(self, group_id: str = "", *, is_group: bool = False) -> bool:
         if self.guard.group_mode == "off":
             return True
