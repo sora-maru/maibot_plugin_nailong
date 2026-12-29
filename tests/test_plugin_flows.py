@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import re
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -71,7 +72,7 @@ async def setup_plugin(tmp_path, monkeypatch):
             await plugin.on_unload()
 
 
-@pytest.mark.parametrize("text", ["奶蛙 开心", "/来只奶蛙 开心", "蛙来", "随机表情", "龙来", "/奶龙"])
+@pytest.mark.parametrize("text", ["/奶蛙 开心", "/来只奶蛙 开心", "/蛙来", "/随机表情", "/龙来", "/奶龙"])
 async def test_command_and_sdk_context(setup_plugin, text):
     plugin, send, calls = await setup_plugin(send={"fallback_random_on_miss": False})
     assert not calls
@@ -84,7 +85,7 @@ async def test_command_and_sdk_context(setup_plugin, text):
         assert result.format == "GIF" and result.n_frames == 1
     assert not plugin.services.limiter.check_and_acquire("123", "other", commit=False).allowed
     assert not plugin.services.limiter.check_and_acquire("other", "456", commit=False).allowed
-    assert await plugin.handle_nailong("session", text="奶蛙 今天不存在的词") != IGNORED
+    assert await plugin.handle_nailong("session", text="/奶蛙 今天不存在的词") != IGNORED
     assert send.emoji.await_count == 1
     assert "没有符合" in send.text.await_args.args[0]
     status = await plugin.handle_nailong("session", text="/奶龙状态")
@@ -109,10 +110,10 @@ async def test_prefix_and_permissions(setup_plugin):
 async def test_cooldowns_and_concurrent_requests(setup_plugin, notify):
     plugin, send, _ = await setup_plugin(guard={"notify_on_cooldown": notify, "group_mode": "blacklist", "group_list": ["9"]},
                                           trigger={"enable_tool": True})
-    assert await plugin.handle_nailong("room", text="奶龙", group_id="9") == IGNORED
+    assert await plugin.handle_nailong("room", text="/奶龙", group_id="9") == IGNORED
     tool = plugin.send_nailong_or_naiwa_meme
     assert (await tool(stream_id="room", group_id="9"))["code"] == "PERMISSION_DENIED"
-    first, second = await asyncio.gather(*(plugin.handle_nailong("room", text="奶龙", group_id="1", user_id=user)
+    first, second = await asyncio.gather(*(plugin.handle_nailong("room", text="/奶龙", group_id="1", user_id=user)
                                            for user in ("alice", "bob")))
     assert first == (True, "", 2) and second[0] and second[2] == 2
     if notify:
@@ -157,7 +158,7 @@ async def test_send_failure_does_not_charge(setup_plugin):
     assert not plugin.services.selector._recent and not plugin.services.limiter._expires
     send.image.assert_not_awaited()
     send.emoji.return_value = True
-    assert await plugin.handle_nailong(text="奶龙", **kwargs) == (True, "", 2)
+    assert await plugin.handle_nailong(text="/奶龙", **kwargs) == (True, "", 2)
     assert plugin.services.selector._recent and plugin.services.limiter._expires
 
 
@@ -198,7 +199,7 @@ async def test_local_offline_and_disabled_tool(setup_plugin, tmp_path):
     plugin, send, calls = await setup_plugin(offline, sources={"local_nailong_dir": str(local)})
     assert (await plugin.send_nailong_or_naiwa_meme(stream_id="abc"))["code"] == "PERMISSION_DENIED"
     assert (await plugin.get_status())["sources"]["nailong"]["local_count"] == 1 and not calls
-    assert await plugin.handle_nailong("room", text="奶龙") == (True, "", 2)
+    assert await plugin.handle_nailong("room", text="/奶龙") == (True, "", 2)
     assert send.emoji.await_count == 1
     result = await plugin.refresh_index("nailong")
     assert not result["success"] and result["sources"]["nailong"]["stale"]
@@ -256,7 +257,7 @@ async def test_reload_while_downloading(setup_plugin):
     old = plugin.services
     await plugin.on_config_update("bot", {}, "1")
     assert plugin.services is old and plugin.config_generation == 0
-    pending = asyncio.create_task(plugin.handle_nailong("chat", text="奶龙"))
+    pending = asyncio.create_task(plugin.handle_nailong("chat", text="/奶龙"))
     await asyncio.wait_for(started.wait(), 2)
     updated = plugin.get_default_config()
     updated["send"]["mode"] = "image"
@@ -271,7 +272,7 @@ async def test_reload_while_downloading(setup_plugin):
     assert plugin.config_generation == 1
     await plugin.on_unload()
     assert current.client._client.is_closed and plugin.services is None
-    assert await plugin.handle_nailong("chat", text="奶蛙") == IGNORED
+    assert await plugin.handle_nailong("chat", text="/奶蛙") == IGNORED
 
 
 async def test_reload_during_index_refresh(setup_plugin, tmp_path):
@@ -297,22 +298,145 @@ async def test_reload_during_index_refresh(setup_plugin, tmp_path):
     send.emoji.assert_not_awaited()
 
 
+def registered_pattern(plugin):
+    command = next(item for item in plugin.get_components() if item["type"] == "COMMAND")
+    assert command["metadata"]["aliases"] == []
+    return re.compile(command["metadata"]["command_pattern"])
+
+
+async def test_all_command_forms(setup_plugin):
+    plugin, _, _ = await setup_plugin()
+    pattern = registered_pattern(plugin)
+    trigger = plugin.config.trigger
+    for alias in trigger.nailong_aliases + trigger.naiwa_aliases + trigger.random_aliases + trigger.status_aliases:
+        status = alias in trigger.status_aliases
+        for suffix in ("",) if status else ("", " 开心"):
+            body = alias + suffix
+            direct = "/" + body
+            assert await plugin.nailong_at_command({"processed_plain_text": direct}) == {"action": "continue"}
+            match = pattern.search(direct)
+            assert match["status" if status else "alias"] == alias
+            assert match["keyword"] == (suffix.strip() or None)
+            for prefix in ("@bot ", "@bot /", "@bot @bot ", "@bot ///"):
+                text = prefix + body
+                message = {"processed_plain_text": text, "is_at": True, "session_id": "chat"}
+                result = await plugin.nailong_at_command(message, hook_name="chat.receive.after_process")
+                assert result == {"action": "continue", "modified_kwargs": {
+                    "message": {**message, "processed_plain_text": direct}}}
+                assert message["processed_plain_text"] == text
+
+
+async def test_structured_mention_identity(setup_plugin):
+    plugin, _, _ = await setup_plugin()
+    bot = {"type": "at", "data": {"target_user_id": "1", "target_user_cardname": "bot"}}
+    other = {"type": "at", "target_user_id": "2", "target_user_nickname": "其他群友"}
+    space = {"type": "text", "data": "\t "}
+    message = {"account_id": "1", "processed_plain_text": " @bot\t@bot 奶龙",
+               "raw_message": {"components": [space, bot, space, bot]}}
+    result = await plugin.nailong_at_command(message)
+    assert result["modified_kwargs"]["message"]["processed_plain_text"] == "/奶龙"
+    for parts, text in (
+        ([other], "@其他群友 奶龙"), ([other, bot], "@其他群友 @bot 奶龙"),
+        ([bot, other], "@bot @其他群友 奶龙"), ([bot], "@bot2 奶龙"),
+        ([bot], "@其他群友 奶龙"), ([bot], "@bot @bot 奶龙"),
+        ([{"type": "text", "data": "正文"}, bot], "@bot 奶龙"),
+        ([{"type": "text", "data": "\n"}, bot], "@bot 奶龙"),
+    ):
+        payload = {**message, "raw_message": parts, "processed_plain_text": text, "is_at": True}
+        assert await plugin.nailong_at_command(payload) == {"action": "continue"}
+
+
+async def test_no_interception_or_multiline(setup_plugin):
+    plugin, _, _ = await setup_plugin()
+    pattern = registered_pattern(plugin)
+    for text in ("奶龙 好可爱", "奶蛙 表情包", "随机表情 真多", "奶龙状态 怎么样", "@其他群友 奶龙"):
+        assert pattern.search(text) is None
+        message = {"processed_plain_text": text, "is_at": False, "is_mentioned": False}
+        assert await plugin.nailong_at_command(message) == {"action": "continue"}
+        assert await plugin.handle_nailong("chat", text=text) == IGNORED
+    for separator in "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029":
+        for body in (f"奶龙 开心{separator}继续", f"奶龙{separator}", f"{separator}奶龙"):
+            assert pattern.search("/" + body) is None
+            for prefix in ("@bot ", "@bot /"):
+                message = {"processed_plain_text": prefix + body, "is_mentioned": True, "bot_name": "bot"}
+                assert await plugin.nailong_at_command(message) == {"action": "continue"}
+    for text in ("@bot 奶龙状态 怎么样", "@bot /奶蛙状态 开心", "@bot 其他", "奶龙"):
+        assert await plugin.nailong_at_command({"processed_plain_text": text, "is_at": True}) == {"action": "continue"}
+
+
+@pytest.mark.parametrize("text,identity", [
+    ("@其他群友 奶龙 麦麦", {"bot_name": "麦麦"}),
+    ("@其他群友 奶龙 麦麦", {}),
+    ("@麦麦 奶龙", {}),
+    ("@麦麦2 奶龙", {"bot_name": "麦麦"}),
+    ("@麦麦 @其他群友 奶龙", {"bot_name": "麦麦"}),
+    ("@其他群友 @麦麦 奶龙", {"bot_name": "麦麦"}),
+])
+async def test_text_mention_without_verified_identity(setup_plugin, text, identity):
+    plugin, send, _ = await setup_plugin()
+    message = {"processed_plain_text": text, "is_at": False, "is_mentioned": True,
+               "raw_message": [{"type": "text", "data": text}], **identity}
+    assert await plugin.nailong_at_command(message) == {"action": "continue"}
+    assert registered_pattern(plugin).search(text) is None
+    assert await plugin.handle_nailong("chat", message=message) == IGNORED
+    send.emoji.assert_not_awaited()
+
+
+@pytest.mark.parametrize("text,is_at,identity,expected", [
+    ("@10000 奶龙", False, {"account_id": "10000"}, "/奶龙"),
+    ("@麦麦 奶蛙 开心", False, {"bot_name": "麦麦"}, "/奶蛙 开心"),
+    ("@10000 @BOT @Mai 奶蛙 开心", False,
+     {"self_id": 10000, "bot_nickname": "bot", "bot_aliases": ["@mai"]}, "/奶蛙 开心"),
+    ("@麦麦 奶龙", True, {}, "/奶龙"),
+    ("@麦麦 @麦麦 奶蛙 开心", True, {"account_id": "10000"}, "/奶蛙 开心"),
+])
+async def test_text_mention_with_verified_identity(setup_plugin, text, is_at, identity, expected):
+    plugin, send, _ = await setup_plugin()
+    message = {"processed_plain_text": text, "is_at": is_at, "is_mentioned": not is_at, **identity}
+    result = await plugin.nailong_at_command(message)
+    updated = result["modified_kwargs"]["message"]
+    assert updated["processed_plain_text"] == expected
+    assert await plugin.handle_nailong("chat", message=updated) == (True, "", 2)
+    send.emoji.assert_awaited_once()
+
+
+async def test_hook_switches_and_optional_prefix(setup_plugin):
+    plugin, _, _ = await setup_plugin()
+    message = {"processed_plain_text": "@bot 奶蛙状态", "is_mentioned": True, "bot_name": "bot"}
+    assert await plugin.nailong_at_command("invalid") == {"action": "continue"}
+    assert await plugin.nailong_at_command({**message, "is_mentioned": 1}) == {"action": "continue"}
+    for section, key in (("trigger", "enable_command"), ("plugin", "enabled")):
+        config = plugin.get_default_config()
+        config[section][key] = False
+        plugin.set_plugin_config(config)
+        assert await plugin.nailong_at_command(message) == {"action": "continue"}
+    config = plugin.get_default_config()
+    config["trigger"].update(require_prefix=False, prefix="++")
+    plugin.set_plugin_config(config)
+    await plugin.on_config_update(CONFIG_RELOAD_SCOPE_SELF, config, "5")
+    pattern = registered_pattern(plugin)
+    assert pattern.search("奶蛙状态") and pattern.search("++奶蛙状态")
+    assert await plugin.handle_nailong("chat", text="奶蛙状态") != IGNORED
+    result = await plugin.nailong_at_command(message)
+    assert result["modified_kwargs"]["message"]["processed_plain_text"] == "++奶蛙状态"
+
+
 async def test_structured_mention_and_stale_groups(setup_plugin):
     plugin, send, _ = await setup_plugin(send={"fallback_random_on_miss": False})
     text = "@机器人 奶蛙 开心"
-    groups = {"prefix": None, "alias": "奶蛙", "keyword": "开心"}
+    groups = {"prefix": "/", "alias": "奶蛙", "keyword": "开心"}
     assert await plugin.handle_nailong("chat", text=text) == IGNORED
     assert await plugin.handle_nailong("chat", text=text, matched_groups=groups) == (True, "", 2)
-    assert await plugin.handle_nailong("chat", text="奶蛙", matched_groups={"alias": "失效别名"}) == IGNORED
-    assert await plugin.handle_nailong("chat", text="奶龙状态 怎么样") == IGNORED
-    assert await plugin.handle_nailong("chat", text="@机器人 奶蛙状态", matched_groups={"status": "奶蛙状态"}) != IGNORED
+    assert await plugin.handle_nailong("chat", text="/奶蛙", matched_groups={"alias": "失效别名"}) == IGNORED
+    assert await plugin.handle_nailong("chat", text="/奶龙状态 怎么样") == IGNORED
+    assert await plugin.handle_nailong("chat", text="@机器人 奶蛙状态", matched_groups={"prefix": "/", "status": "奶蛙状态"}) != IGNORED
     send.emoji.assert_awaited_once()
 
 
 async def test_reload_carries_history_and_guard(setup_plugin):
     plugin, send, _ = await setup_plugin()
-    assert await plugin.handle_nailong("room", text="奶龙", group_id="11", user_id="22") == (True, "", 2)
-    assert await plugin.handle_nailong("room", text="奶蛙") == (True, "", 2)
+    assert await plugin.handle_nailong("room", text="/奶龙", group_id="11", user_id="22") == (True, "", 2)
+    assert await plugin.handle_nailong("room", text="/奶蛙") == (True, "", 2)
     old = plugin.services
     old.limiter._expires[("user", "expired")] = -1
     config = plugin.get_default_config()
@@ -324,8 +448,8 @@ async def test_reload_carries_history_and_guard(setup_plugin):
     assert ("user", "expired") not in service.limiter._expires
     assert list(service.selector._recent["room"]) == [old.selector._recent["room"][-1]]
     assert service.selector._recent["room"].maxlen == 1
-    assert await plugin.handle_nailong("other", text="奶龙", user_id="22") == (True, "", 2)
-    assert await plugin.handle_nailong("room", text="奶龙", group_id="11") == (True, "", 2)
+    assert await plugin.handle_nailong("other", text="/奶龙", user_id="22") == (True, "", 2)
+    assert await plugin.handle_nailong("room", text="/奶龙", group_id="11") == (True, "", 2)
     assert send.emoji.await_count == 2
 
 
@@ -341,7 +465,7 @@ async def test_end_to_end_deadline(setup_plugin, monkeypatch, action):
         await asyncio.sleep(10)
 
     plugin, send, _ = await setup_plugin(slow, trigger={"enable_tool": True})
-    args = {"test_draw": {"character": "nailong"}, "handle_nailong": {"stream_id": "here", "text": "奶龙"},
+    args = {"test_draw": {"character": "nailong"}, "handle_nailong": {"stream_id": "here", "text": "/奶龙"},
             "send_nailong_or_naiwa_meme": {"stream_id": "here", "character": "nailong"}}
     result = await asyncio.wait_for(getattr(plugin, action)(**args.get(action, {})), 0.6)
     if action == "handle_nailong":
@@ -419,5 +543,5 @@ async def test_offline_cached_choice_wins(setup_plugin):
     before = len(calls)
     draw = await plugin.test_draw("nailong")
     assert draw["success"] and draw["from_cache"] and len(calls) == before
-    assert await plugin.handle_nailong("room", text="奶龙") == (True, "", 2)
+    assert await plugin.handle_nailong("room", text="/奶龙") == (True, "", 2)
     send.emoji.assert_awaited_once()

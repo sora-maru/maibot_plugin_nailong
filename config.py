@@ -34,8 +34,8 @@ class TriggerSettings(PluginConfigBase):
         json_schema_extra={"label": "启用硬指令", "hint": "关闭后状态查询也不可用。"},
     )
     require_prefix: bool = Field(
-        default=False, description="要求触发词前带有指定前缀。",
-        json_schema_extra={"label": "必须带前缀", "hint": "关闭后带或不带前缀均可。"},
+        default=True, description="默认仅响应带前缀的命令（如 /奶龙）或 @机器人 奶龙，避免误拦截普通群聊。",
+        json_schema_extra={"label": "必须带前缀", "hint": "仅在主动关闭后，才允许不带前缀且不提及机器人直接触发。"},
     )
     prefix: str = Field(
         default="/", description="设置紧贴触发词的指令标记。",

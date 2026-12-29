@@ -11,8 +11,8 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from maibot_sdk import API, CONFIG_RELOAD_SCOPE_SELF, Command, MaiBotPlugin, Tool
-from maibot_sdk.types import ToolParameterInfo
+from maibot_sdk import API, CONFIG_RELOAD_SCOPE_SELF, Command, HookHandler, MaiBotPlugin, Tool
+from maibot_sdk.types import HookMode, ToolParameterInfo
 
 if __package__:
     from .config import NailongConfig, TriggerSettings
@@ -37,6 +37,8 @@ IGNORED = (False, "", 0)
 WEB_BUDGET = 8.0
 CHAT_BUDGET = 22.0
 DRAIN_SECONDS = 0.75
+LINE_BREAKS = r"\r\n\v\f\x1c-\x1e\x85\u2028\u2029"
+HORIZONTAL = rf"[^\S{LINE_BREAKS}]"
 
 
 def command_pattern(trigger: TriggerSettings) -> str:
@@ -46,8 +48,79 @@ def command_pattern(trigger: TriggerSettings) -> str:
     aliases = trigger.nailong_aliases + trigger.naiwa_aliases + trigger.random_aliases
     names = "|".join(map(re.escape, sorted(aliases, key=len, reverse=True)))
     statuses = "|".join(map(re.escape, trigger.status_aliases))
-    draw = rf"(?P<alias>{names})(?:[ \t]+(?P<keyword>\S[^\r\n]{{0,79}}))?"
-    return rf"\A\s*{prefix}(?:(?P<status>{statuses})|{draw})\s*\Z"
+    draw = rf"(?P<alias>{names})(?:{HORIZONTAL}+(?P<keyword>\S[^{LINE_BREAKS}]{{0,79}}))?"
+    return rf"\A{HORIZONTAL}*{prefix}(?:(?P<status>{statuses})|{draw}){HORIZONTAL}*\Z"
+
+
+def _field(component: Any, name: str) -> Any:
+    return component.get(name) if isinstance(component, dict) else getattr(component, name, None)
+
+
+def _component_type(component: Any) -> str | None:
+    return _field(component, "type") or _field(component, "format_name") or {
+        "AtComponent": "at", "TextComponent": "text",
+    }.get(type(component).__name__)
+
+
+def _bot_identifiers(message: dict) -> set[str]:
+    values = [message.get(key) for key in ("account_id", "self_id", "bot_name", "bot_nickname")]
+    aliases = message.get("bot_aliases")
+    if isinstance(aliases, str):
+        values.append(aliases)
+    elif isinstance(aliases, (list, tuple, set)):
+        values.extend(aliases)
+    return {
+        str(value).strip().removeprefix("@").casefold()
+        for value in values if isinstance(value, (str, int)) and not isinstance(value, bool)
+    }
+
+
+def _mentioned_body(message: dict) -> str | None:
+    text = message.get("processed_plain_text")
+    if not isinstance(text, str) or re.search(rf"[{LINE_BREAKS}]", text):
+        return None
+    text = text.strip()
+    if not text.startswith("@"):
+        return None
+    raw = message.get("raw_message")
+    parts = raw if isinstance(raw, (list, tuple)) else _field(raw, "components") or []
+    if not isinstance(parts, (list, tuple)):
+        return None
+    if not any(_component_type(part) == "at" for part in parts):
+        direct = message.get("is_at") is True
+        if not direct and message.get("is_mentioned") is not True:
+            return None
+        mentions = re.match(rf"(?:@\S+{HORIZONTAL}+)+", text)
+        if not mentions:
+            return None
+        if not direct:
+            identifiers = _bot_identifiers(message)
+            if any(token[1:].casefold() not in identifiers for token in mentions.group().split()):
+                return None
+        return text[mentions.end():]
+
+    account = message.get("account_id")
+    mentioned = False
+    for part in parts:
+        kind = _component_type(part)
+        data = _field(part, "data")
+        fields = data if isinstance(data, dict) else part
+        if kind == "text":
+            content = data if isinstance(data, str) else _field(fields, "text")
+            if isinstance(content, str) and re.fullmatch(rf"{HORIZONTAL}*", content):
+                continue
+            break
+        if kind != "at":
+            break
+        if not account or _field(fields, "target_user_id") != account:
+            return None
+        name = _field(fields, "target_user_cardname") or _field(fields, "target_user_nickname") or account
+        token = f"@{name}"
+        if not text.startswith(token) or not text[len(token):len(token) + 1].isspace():
+            return None
+        text = text[len(token):].lstrip()
+        mentioned = True
+    return text if mentioned else None
 
 
 def _command_match(trigger, groups, args):
@@ -213,6 +286,7 @@ class NailongPlugin(MaiBotPlugin):
         for component in components:
             if component["name"] == "nailong":
                 component["metadata"]["command_pattern"] = command_pattern(trigger)
+                component["metadata"]["aliases"] = []
         return components
 
     async def _start(self, previous=None):
@@ -359,7 +433,23 @@ class NailongPlugin(MaiBotPlugin):
             return IGNORED
         return (True, text, 2) if sent and self._current(service) else IGNORED
 
-    @Command("nailong", description="点选奶龙、奶蛙或查询状态", pattern=command_pattern(TriggerSettings()))
+    @HookHandler("chat.receive.after_process", name="nailong_at_command", mode=HookMode.BLOCKING)
+    async def nailong_at_command(self, message: dict | None = None, **kwargs: Any) -> dict:
+        trigger = self.config.trigger
+        if not self.config.plugin.enabled or not trigger.enable_command or not isinstance(message, dict):
+            return {"action": "continue"}
+        body = _mentioned_body(message)
+        if not body:
+            return {"action": "continue"}
+        body = re.sub(rf"^(?:{re.escape(trigger.prefix)})+", "", body)
+        rewritten = trigger.prefix + body
+        if rewritten == message["processed_plain_text"] or not re.fullmatch(command_pattern(trigger), rewritten):
+            return {"action": "continue"}
+        updated = dict(message)
+        updated["processed_plain_text"] = rewritten
+        return {"action": "continue", "modified_kwargs": {"message": updated}}
+
+    @Command("nailong", description="点选奶龙、奶蛙或查询状态", pattern=command_pattern(TriggerSettings()), aliases=[])
     @_budget("command")
     async def handle_nailong(
         self, stream_id: str = "", matched_groups: dict | None = None, **kwargs: Any,

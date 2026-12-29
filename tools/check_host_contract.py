@@ -79,29 +79,52 @@ async def check_commands(host: Path, version: str, plugin_id: str, meta, command
     execute([query_class], query_path, namespace)
     query = namespace["ComponentQueryService"]()
     query._get_runtime_manager = lambda: manager
-    assert query.find_command_by_text("奶龙状态")
-    assert query.find_command_by_text("奶龙状态 怎么样") is None
-    assert query.find_command_by_text("/奶蛙状态 开心") is None
+    assert command.metadata["aliases"] == []
+    for text in ("奶龙", "奶龙状态", "奶龙 好可爱", "奶蛙 表情包", "随机表情 真多", "奶龙状态 怎么样",
+                 "/奶蛙状态 开心", "/奶龙 开心\n继续", "/奶蛙 开心\u2028继续"):
+        assert registry.find_command_by_text(text) is None, text
     at = namespace["AtComponent"](target_user_id="bot", target_user_cardname="机器人", target_user_nickname="")
     info = SimpleNamespace(user_info=SimpleNamespace(user_id="123"), group_info=SimpleNamespace(group_id="456"),
                            additional_config={})
-    message = SimpleNamespace(processed_plain_text="@机器人 奶蛙 开心", raw_message=SimpleNamespace(components=[at]),
-                              session_id="chat", account_id="bot", platform="qq", message_info=info)
-    text = namespace["get_command_text"](message)
-    assert text == "奶蛙 开心"
-    executor, groups, info = query.find_command_by_text(text)
-    assert info.name == "nailong" and groups["alias"] == "奶蛙" and groups["keyword"] == "开心"
-    await executor(message=message, matched_groups=groups)
-    call = supervisor.invoke_plugin.await_args.kwargs
-    assert call["method"] == "plugin.invoke_command" and call["component_name"] == "nailong"
-    args = call["args"]
-    assert args["text"] == message.processed_plain_text and args["matched_groups"] == groups
-    assert (args["stream_id"], args["group_id"], args["user_id"]) == ("chat", "456", "123")
     module = sys.modules[meta.module_name]
-    match = module._command_match(meta.instance.config.trigger, args["matched_groups"], args)
-    assert match["alias"] == "奶蛙" and match["keyword"] == "开心"
+    for alias in ("奶龙", "奶蛙", "随机表情", "奶龙状态", "奶蛙状态"):
+        status = alias.endswith("状态")
+        keyword = None if status else "开心"
+        body = alias if status else alias + " 开心"
+        expected = {"prefix": "/", "status": alias if status else None,
+                    "alias": None if status else alias, "keyword": keyword}
+        for prefix in ("/", "@机器人 /", "@机器人 ", "@机器人 @机器人 "):
+            mentions = [at] * prefix.count("@")
+            payload = {"processed_plain_text": prefix + body, "account_id": "bot",
+                       "raw_message": [{"type": "at", "data": vars(part)} for part in mentions]}
+            result = await meta.instance.nailong_at_command(message=payload, hook_name="chat.receive.after_process")
+            assert result["action"] == "continue"
+            if mentions:
+                payload = result["modified_kwargs"]["message"]
+            else:
+                assert "modified_kwargs" not in result
+            assert payload["processed_plain_text"] == "/" + body
+            message = SimpleNamespace(processed_plain_text=payload["processed_plain_text"],
+                                      raw_message=SimpleNamespace(components=mentions), session_id="chat",
+                                      account_id="bot", platform="qq", message_info=info)
+            text = namespace["get_command_text"](message)
+            assert text == "/" + body
+            assert registry.find_command_by_text(text)[1] == expected
+            executor, groups, command_info = query.find_command_by_text(text)
+            assert command_info.name == "nailong" and groups == expected
+            await executor(message=message, matched_groups=groups)
+            call = supervisor.invoke_plugin.await_args.kwargs
+            assert call["method"] == "plugin.invoke_command" and call["component_name"] == "nailong"
+            args = call["args"]
+            assert args["text"] == text and args["matched_groups"] == expected
+            assert (args["stream_id"], args["group_id"], args["user_id"]) == ("chat", "456", "123")
+            match = module._command_match(meta.instance.config.trigger, args["matched_groups"], args)
+            assert match.groupdict() == expected
+    message.processed_plain_text = "@机器人 /奶龙"
+    message.raw_message.components = [at]
+    assert namespace["get_command_text"](message) == "/奶龙"
     at.target_user_id = "other"
-    assert query.find_command_by_text(namespace["get_command_text"](message)) is None
+    assert registry.find_command_by_text(namespace["get_command_text"](message)) is None
     return source.name
 
 
@@ -159,7 +182,8 @@ def check_contract(host: Path, root: Path) -> dict:
     assert len(components) == len(by_name)
     assert by_name["nailong"]["type"] == "COMMAND"
     assert by_name["send_nailong_or_naiwa_meme"]["type"] == "TOOL"
-    assert len(components) == 7
+    assert by_name["nailong_at_command"]["type"] == "HOOK_HANDLER"
+    assert len(components) == 8
     assert set(manifest["capabilities"]) == {"send.text", "send.image", "send.emoji"}
 
     registry_path = host / "src/plugin_runtime/capabilities/registry.py"

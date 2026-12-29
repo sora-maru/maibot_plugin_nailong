@@ -25,7 +25,7 @@ def test_manifest():
     manifest = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8"))
     assert manifest["manifest_version"] == 2
     assert manifest["id"] == "github.sora-maru.nailong"
-    assert manifest["version"] == "0.1.0"
+    assert manifest["version"] == "0.1.1"
     assert manifest["name"] == "召唤奶龙"
     assert HAN.search(manifest["description"])
     assert manifest["author"] == {"name": "sora-maru", "url": "https://github.com/sora-maru"}
@@ -52,7 +52,7 @@ def test_defaults_and_chinese_schema():
     assert plugin.config.model_dump() == defaults == NailongConfig().model_dump()
     assert defaults["plugin"] == {"enabled": True, "config_version": "1.0.0"}
     assert plugin.config.trigger.enable_command and not plugin.config.trigger.enable_tool
-    assert plugin.config.trigger.prefix == "/" and not plugin.config.trigger.require_prefix
+    assert plugin.config.trigger.prefix == "/" and plugin.config.trigger.require_prefix is True
     assert plugin.config.send.mode == "emoji" and plugin.config.send.fallback_to_image
     assert not plugin.config.send.only_gif and plugin.config.send.dedup_window_size == 10
     sources = plugin.config.sources
@@ -125,8 +125,8 @@ def test_normalization_and_patterns():
 
     default = pattern()
     for alias in ("奶龙", "来个奶龙", "来只奶龙", "龙来", "奶蛙", "来个奶蛙", "来只奶蛙", "蛙来", "随机表情", "奶龙状态", "奶蛙状态"):
-        assert default.fullmatch(alias) and default.fullmatch("/" + alias)
-    assert default.fullmatch("奶蛙 开心")["keyword"] == "开心"
+        assert not default.fullmatch(alias) and default.fullmatch("/" + alias)
+    assert default.fullmatch("/奶蛙 开心")["keyword"] == "开心"
     assert not default.fullmatch("我喜欢奶蛙")
     assert not default.fullmatch("奶龙状态 怎么样") and not default.fullmatch("/奶蛙状态 开心")
     settings = plugin.get_default_config()
@@ -149,7 +149,12 @@ def test_isolated_runner_and_webui(monkeypatch, tmp_path):
         plugin.set_plugin_config({})
         components = plugin.get_components()
         registered = {item["name"]: item for item in components}
-        assert len(registered) == len(components) == 7
+        assert len(registered) == len(components) == 8
+        assert registered["nailong"]["metadata"]["aliases"] == []
+        hook = registered["nailong_at_command"]
+        assert hook["type"] == "HOOK_HANDLER"
+        assert hook["metadata"]["hook"] == "chat.receive.after_process"
+        assert hook["metadata"]["mode"] == "blocking"
         assert registered["nailong"]["type"] == "COMMAND" and registered[TOOL]["type"] == "TOOL"
         params = registered[TOOL]["metadata"]["parameters"]
         assert {param["name"]: param["default"] for param in params} == {"character": "random", "keyword_or_mood": ""}
@@ -162,7 +167,9 @@ def test_isolated_runner_and_webui(monkeypatch, tmp_path):
         assert set(page["queries"]) == {"get_status"}
         assert set(page["actions"]) == {"refresh_index", "test_draw", "check_connectivity", "clear_cache"}
         bindings = page["queries"] | page["actions"]
-        assert {binding["api"] for binding in bindings.values()} == set(registered) - {TOOL, "nailong"}
+        assert {binding["api"] for binding in bindings.values()} == {
+            name for name, item in registered.items() if item["type"] == "API"
+        }
         for name, binding in bindings.items():
             api = registered[binding["api"]]
             assert binding["api"] == name
@@ -197,9 +204,9 @@ async def exercise_lifecycle(plugin, tmp_path):
     assert (await plugin.test_draw())["code"] == "NO_MATCH"
     assert (await plugin.refresh_index())["success"]
     assert (await plugin.clear_cache())["success"]
-    assert not (await plugin.handle_nailong("chat", text="奶龙", group_id="456"))[0]
+    assert not (await plugin.handle_nailong("chat", text="/奶龙", group_id="456"))[0]
     send.text.assert_not_awaited()
-    success, reply, level = await plugin.handle_nailong("chat", text="奶蛙状态", group_id="123")
+    success, reply, level = await plugin.handle_nailong("chat", text="/奶蛙状态", group_id="123")
     assert success and "已加载" in reply and level == 2
     send.text.assert_awaited_once_with(reply, "chat")
 
@@ -208,7 +215,7 @@ async def exercise_lifecycle(plugin, tmp_path):
         return True
 
     send.text.side_effect = unload_during_send
-    assert not (await plugin.handle_nailong("chat", text="奶蛙 开心"))[0]
+    assert not (await plugin.handle_nailong("chat", text="/奶蛙 开心"))[0]
     assert not (await plugin.get_status())["loaded"] and plugin.config_generation == 2
-    assert not (await plugin.handle_nailong("chat", text="奶龙"))[0]
+    assert not (await plugin.handle_nailong("chat", text="/奶龙"))[0]
     assert send.text.await_count == 2
