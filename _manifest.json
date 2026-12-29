@@ -1,0 +1,24 @@
+{
+  "manifest_version": 2,
+  "id": "github.sora-maru.nailong",
+  "version": "0.1.0",
+  "name": "奶龙奶蛙表情包助手",
+  "description": "通过中文指令或麦麦工具按角色和心情点选表情包。当前为开发骨架，提供双源配置、状态查询与管理入口，尚未开放发图。",
+  "author": {"name": "sora-maru", "url": "https://github.com/sora-maru"},
+  "license": "MIT",
+  "urls": {
+    "repository": "https://github.com/sora-maru/maibot_plugin_nailong",
+    "homepage": "https://github.com/sora-maru/maibot_plugin_nailong",
+    "documentation": "https://github.com/sora-maru/maibot_plugin_nailong#readme",
+    "issues": "https://github.com/sora-maru/maibot_plugin_nailong/issues"
+  },
+  "host_application": {"min_version": "1.4.8", "max_version": "1.5.99"},
+  "sdk": {"min_version": "2.23.0", "max_version": "2.24.99"},
+  "plugin_type": "media",
+  "capabilities": ["send.text", "send.image", "send.emoji"],
+  "dependencies": [
+    {"type": "python_package", "name": "httpx", "version_spec": ">=0.27.0"},
+    {"type": "python_package", "name": "Pillow", "version_spec": ">=10.0.0"}
+  ],
+  "i18n": {"default_locale": "zh-CN", "supported_locales": ["zh-CN"]}
+}

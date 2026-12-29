@@ -1,0 +1,20 @@
+{
+  "schema_version": 2,
+  "required_capabilities": ["custom_pages", "structured_arguments"],
+  "pages": [{
+    "id": "nailong_manager", "title": "奶龙奶蛙助手", "placement": "sidebar", "icon": "puzzle",
+    "mode": "custom", "entry": "webui/index.html", "layout": "viewport",
+    "queries": {
+      "status": {"api": "nailong_web_status"}
+    },
+    "actions": {
+      "refresh": {"api": "nailong_web_refresh"},
+      "preview": {"api": "nailong_web_preview", "parameters": {
+        "character": {"type": "string", "choices": ["random", "nailong", "naiwa"]},
+        "keyword_or_mood": {"type": "string", "max_length": 80}
+      }},
+      "probe": {"api": "nailong_web_probe"},
+      "clear_cache": {"api": "nailong_web_clear_cache"}
+    }
+  }]
+}

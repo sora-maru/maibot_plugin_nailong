@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>奶龙奶蛙助手</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px/1.6 system-ui, sans-serif; --line: #82948555; }
+    body { margin: 0; background: light-dark(#f6f8f3, #16231f); color: light-dark(#20342d, #eff6eb); }
+    main { max-width: 780px; margin: auto; padding: clamp(16px, 4vw, 48px); }
+    h1, h2, p { margin: 0 0 12px; } h1 { font-size: 1.65rem; } h2 { font-size: 1.1rem; }
+    section { padding: 20px; margin: 18px 0; border: 1px solid var(--line); border-radius: 16px; background: light-dark(white, #20352d); }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; }
+    button, input, select { padding: 9px 14px; font: inherit; border-radius: 9px; border: 1px solid var(--line); min-width: 0; }
+    input { flex: 1 1 12rem; } button { background: #ffe08a; color: #3f3110; cursor: pointer; }
+    button:hover { background: #ffcf49; } button:disabled { opacity: .6; cursor: wait; }
+    #clear { color: light-dark(#a53623, #ffc8ba); background: transparent; }
+    output { display: block; margin-top: 14px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>奶龙奶蛙助手</h1>
+    <p>开发预览 · 目前可查看配置状态，图库操作尚未开放。</p>
+    <section>
+      <h2>状态概览</h2>
+      <p id="summary" role="status">正在读取状态…</p>
+      <div class="row">
+        <button data-call="status">更新状态</button>
+        <button data-call="refresh">刷新索引</button>
+        <button data-call="probe">检测加速连通性</button>
+        <button id="clear">清空缓存</button>
+      </div>
+      <div id="approval" hidden>
+        <p>仅删除下载缓存，不影响本地图库。确定清空？</p>
+        <button data-call="clear_cache">确定清空</button>
+        <button id="cancel">取消</button>
+      </div>
+    </section>
+    <section>
+      <h2>测试抽图 · 不发送到聊天</h2>
+      <div class="row">
+        <select aria-label="角色" id="character">
+          <option value="random">随机角色</option><option value="nailong">奶龙</option><option value="naiwa">奶蛙</option>
+        </select>
+        <input id="keyword" aria-label="关键词或心情" placeholder="关键词或心情，如开心" maxlength="80">
+        <button data-call="preview">预览抽图</button>
+      </div>
+    </section>
+    <output id="notice" aria-live="polite"></output>
+  </main>
+  <script>
+    const element = id => document.getElementById(id);
+    const summary = element('summary');
+    const notice = element('notice');
+    const buttons = document.querySelectorAll('button');
+    const state = value => value ? '已开启' : '已关闭';
+    async function request(name) {
+      buttons.forEach(button => button.disabled = true);
+      element('approval').hidden = true;
+      notice.textContent = '';
+      try {
+        if (!window.maibot) {
+          summary.textContent = '请在 MaiBot 管理台中打开此页，以读取插件状态。';
+          return;
+        }
+        await window.maibot.ready;
+        if (name === 'status') {
+          const data = await window.maibot.query('status', {});
+          if (!data.success) throw new Error();
+          summary.textContent = [data.loaded ? '已加载' : '未加载', '插件' + state(data.enabled),
+            '奶龙源' + state(data.nailong), '奶蛙源' + state(data.naiwa), '配置代次 ' + data.generation].join(' · ');
+        } else {
+          const args = name === 'preview' ? {character: element('character').value, keyword_or_mood: element('keyword').value.trim()} : {};
+          const data = await window.maibot.action(name, args);
+          notice.textContent = data.message || '操作暂不可用。';
+        }
+      } catch {
+        if (name === 'status') summary.textContent = '状态暂不可用。';
+        notice.textContent = '请求失败，请检查插件是否已加载后重试。';
+      } finally {
+        buttons.forEach(button => button.disabled = false);
+      }
+    }
+    element('clear').onclick = () => element('approval').hidden = false;
+    element('cancel').onclick = () => element('approval').hidden = true;
+    document.querySelectorAll('[data-call]').forEach(button => button.onclick = () => request(button.dataset.call));
+    request('status');
+  </script>
+</body>
+</html>
