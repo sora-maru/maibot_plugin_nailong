@@ -128,6 +128,22 @@ async def check_commands(host: Path, version: str, plugin_id: str, meta, command
     return source.name
 
 
+def check_local_icon(host: Path, root: Path, manifest: dict) -> None:
+    path = host / "src/webui/routers/plugin/icon_routes.py"
+    constants = {"_LOCAL_ICON_SUFFIXES", "_MAX_ICON_BYTES"}
+    functions = {"_get_local_icon_path", "_validate_local_icon_path"}
+    nodes = [node for node in source_nodes(path) if (
+        isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id in constants for target in node.targets)
+    ) or (isinstance(node, ast.FunctionDef) and node.name in functions)]
+    namespace = {**vars(typing), "Path": Path, "HTTPException": lambda **kwargs: ValueError(kwargs["detail"])}
+    execute(nodes, path, namespace)
+    relative = namespace["_get_local_icon_path"](manifest)
+    assert relative == "assets/icon.png"
+    namespace["_validate_local_icon_path"](relative)
+    icon = (root / relative).resolve(strict=True)
+    assert icon.is_relative_to(root) and icon.is_file() and icon.stat().st_size <= namespace["_MAX_ICON_BYTES"]
+
+
 def check_contract(host: Path, root: Path) -> dict:
     if not __debug__:
         raise RuntimeError("契约检查不能关闭断言，请移除 -O。")
@@ -155,9 +171,9 @@ def check_contract(host: Path, root: Path) -> dict:
     sdk_dir = Path(os.environ["MAIBOT_PLUGIN_SDK_PATH"]).resolve()
     assert Path(sdk.__file__).resolve().is_relative_to(sdk_dir)
     sdk_version = sdk.__version__
-    assert sdk_dir.name == f"maibot-sdk-v{sdk_version}"
+    assert sdk_dir.name in {f"maibot-sdk-v{sdk_version}", f"nailong-sdk-{sdk_version}"}
     assert host.name.endswith(source_version), (host, source_version)
-    for version in ("1.4.8", "1.4.10", "1.5.0"):
+    for version in ("1.4.8", "1.4.10", "1.5.0", "1.5.1"):
         validator = validator_module.ManifestValidator(host_version=version, sdk_version=sdk_version, project_root=host)
         assert validator.validate(manifest), validator.errors
         assert not validator.errors and not validator.warnings, (validator.errors, validator.warnings)
@@ -166,6 +182,8 @@ def check_contract(host: Path, root: Path) -> dict:
         assert not validator.validate(manifest), "不应接受低于声明下限的 Host"
         assert len(validator.errors) == 1 and "1.4.8" in str(validator.errors), validator.errors
         return {"host": source_version, "sdk": sdk_version, "result": "按预期拒绝低于 1.4.8 的宿主"}
+    if source_version == "1.5.1":
+        check_local_icon(host, root, manifest)
     schema = importlib.import_module("src.plugin_runtime.webui_schema")
     extension = schema.load_webui_extension(str(root))
     assert extension and len(extension.pages) == 1
@@ -251,10 +269,12 @@ def main():
         print(json.dumps(check_contract(args.host.resolve(), root), ensure_ascii=False), flush=True)
         return
     hosts = [args.host] if args.host else [args.work / name for name in (
-        "maibot-host-v1.4.7", "maibot-host-v1.4.10", "battlenet-host-1.5.0",
+        "maibot-host-v1.4.7", "maibot-host-v1.4.10", "battlenet-host-1.5.0", "nailong-host-1.5.1",
     )]
-    sdks = [args.sdk] if args.sdk else [args.work / f"maibot-sdk-v{version}" for version in ("2.23.0", "2.24.0")]
-    print("清单版本边界：1.4.7 应拒绝；1.4.8 仅校验清单。Host 1.5.0 官方要求 SDK >=2.24.0；"
+    sdks = [args.sdk] if args.sdk else [args.work / name for name in (
+        "maibot-sdk-v2.23.0", "maibot-sdk-v2.24.0", "nailong-sdk-2.25.0",
+    )]
+    print("清单版本边界：1.4.7 应拒绝；1.4.8 仅校验清单。Host 1.5.x 官方要求 SDK >=2.24.0；"
           "搭配 2.23.0 仅作源码交叉检查，不代表官方支持。", flush=True)
     print("运行链路验证范围：真实 ComponentRegistry 和 ComponentQueryService 命令方法，模拟消息、权限和 RPC，"
           "不含在线 QQ 及完整宿主进程。", flush=True)

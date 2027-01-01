@@ -3,13 +3,16 @@ import importlib.util
 import json
 import re
 import sys
+from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal, get_args, get_origin
 from unittest.mock import AsyncMock
+from urllib.parse import urlsplit
 
 import pytest
 from maibot_sdk import CONFIG_RELOAD_SCOPE_SELF, MaiBotPlugin
+from PIL import Image
 from pydantic import ValidationError
 
 from config import NailongConfig
@@ -25,7 +28,7 @@ def test_manifest():
     manifest = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8"))
     assert manifest["manifest_version"] == 2
     assert manifest["id"] == "github.sora-maru.nailong"
-    assert manifest["version"] == "0.1.1"
+    assert manifest["version"] == "0.1.2"
     assert manifest["name"] == "召唤奶龙"
     assert HAN.search(manifest["description"])
     assert manifest["author"] == {"name": "sora-maru", "url": "https://github.com/sora-maru"}
@@ -35,7 +38,8 @@ def test_manifest():
         "repository": repo, "homepage": repo, "issues": repo + "/issues", "documentation": repo + "#readme",
     }
     assert manifest["host_application"] == {"min_version": "1.4.8", "max_version": "1.5.99"}
-    assert manifest["sdk"] == {"min_version": "2.23.0", "max_version": "2.24.99"}
+    assert manifest["sdk"] == {"min_version": "2.23.0", "max_version": "2.99.99"}
+    assert manifest["display"] == {"icon": {"type": "local", "value": "assets/icon.png", "fallback": "smile"}}
     assert manifest["plugin_type"] == "media"
     assert manifest["i18n"] == {"default_locale": "zh-CN", "supported_locales": ["zh-CN"]}
     assert set(manifest["capabilities"]) == {"send.text", "send.image", "send.emoji"}
@@ -43,6 +47,30 @@ def test_manifest():
     dependencies = [dep["name"] + dep["version_spec"] for dep in manifest["dependencies"]]
     assert dependencies == (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
     assert dependencies == ["httpx>=0.27.0", "Pillow>=10.0.0"]
+
+
+def test_local_icon():
+    icon = ROOT / "assets/icon.png"
+    assert icon.is_file() and icon.stat().st_size <= 512 * 1024
+    with Image.open(icon) as image:
+        assert image.format == "PNG" and image.size == (512, 512)
+        image.load()
+
+
+def test_webui_links():
+    class LinkChecker(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            assert tag != "iframe"
+            for name, value in attrs:
+                if name not in {"href", "src", "action", "formaction", "xlink:href"} or not value:
+                    continue
+                url = urlsplit(value.strip())
+                if url.scheme or url.netloc:
+                    assert url.scheme in {"http", "https"} and url.hostname, value
+
+    checker = LinkChecker()
+    checker.feed((ROOT / "webui/index.html").read_text(encoding="utf-8"))
+    checker.close()
 
 
 def test_defaults_and_chinese_schema():

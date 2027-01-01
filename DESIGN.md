@@ -90,9 +90,11 @@
 | action: check_connectivity | check_connectivity | 分别检测 raw、API 加速与直连，不接受任意目标地址 |
 | action: clear_cache | clear_cache | 仅清理下载缓存，返回释放量 |
 
-| Host 声明范围 | SDK 2.23.0–2.23.x | SDK 2.24.0–2.24.x |
+| Host 声明范围 | SDK 2.23.x | SDK 2.24.0–2.25.x |
 |---|---|---|
 | 1.4.8–1.4.99 | 目标兼容 | 目标兼容 |
-| 1.5.0–1.5.99 | 仅跨版本源码检查，1.5.0 官方不支持 | 目标兼容 |
+| 1.5.0–1.5.99 | 仅源码交叉检查 | 目标兼容 |
 
-清单上界分别为 1.5.99 和 2.24.99。版本校验不等于每个组合均实机运行。验收先跑离线冒烟，再用真实 Host 的 ManifestValidator、PluginLoader 和 webui_schema 检查注册；`tools/check_host_contract.py` 还通过真实 ComponentRegistry、ComponentQueryService 命令方法与 `get_command_text` 检查结构化提及、正则和参数构造，权限、消息对象及 RPC 为模拟边界。1.4.8 仅查清单下限；精简的 1.5.0 checkout 从同级 `pa-host-1.5.0` 补充消息及路由源码。1.5.0 官方要求 SDK >=2.24.0。真实 QQ 显示效果、外网可用性和宿主 iframe 联调须单独验证。
+清单支持 Host 1.4.8–1.5.x、SDK 2.23.0–2.99.99；源码验证覆盖 SDK 2.23.0、2.24.0、2.25.0，Host 1.5.x 要求 SDK ≥ 2.24.0。本地图标 `assets/icon.png` 为 512×512 PNG，限 512 KiB，回退图标为 `smile`。
+
+`tools/check_host_contract.py` 检查 1.4.7 拒绝加载、1.4.8 清单下限，以及 1.4.10、1.5.0、1.5.1 的隔离加载、WebUI、Runner 注册与命令路由。1.5.0 从同级 `pa-host-1.5.0` 补充消息与路由源码；1.5.1 另查图标路径和大小。消息、权限与 RPC 为模拟，不含在线 QQ 或宿主页面联调。

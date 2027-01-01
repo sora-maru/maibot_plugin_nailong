@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "github.sora-maru.nailong",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "name": "召唤奶龙",
   "description": "通过中文指令或麦麦工具按角色和心情点选表情包。支持云端按需下载、本地图库、动图优化与管理页预览。",
   "author": {"name": "sora-maru", "url": "https://github.com/sora-maru"},
@@ -13,7 +13,8 @@
     "issues": "https://github.com/sora-maru/maibot_plugin_nailong/issues"
   },
   "host_application": {"min_version": "1.4.8", "max_version": "1.5.99"},
-  "sdk": {"min_version": "2.23.0", "max_version": "2.24.99"},
+  "sdk": {"min_version": "2.23.0", "max_version": "2.99.99"},
+  "display": {"icon": {"type": "local", "value": "assets/icon.png", "fallback": "smile"}},
   "plugin_type": "media",
   "capabilities": ["send.text", "send.image", "send.emoji"],
   "dependencies": [

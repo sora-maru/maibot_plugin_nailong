@@ -4,7 +4,7 @@
 
 ## 安装
 
-1. 使用 MaiBot 1.4.8–1.5.x 和 SDK 2.23.0–2.24.x；Host 1.5.0 官方要求 SDK ≥ 2.24.0。把插件目录放入 `plugins/maibot_plugin_nailong/`，确保 `_manifest.json` 和 `plugin.py` 直接位于该目录。
+1. 使用 MaiBot 1.4.8–1.5.x 和 SDK 2.23.0–2.25.x（清单上限 2.99.99）；Host 1.5.x 要求 SDK ≥ 2.24.0。将发行版 ZIP 直接解压到 `plugins/`（最终路径为 `plugins/maibot_plugin_nailong/`，不要嵌套两层目录），保留根目录的 `_manifest.json`、`plugin.py` 和本地图标 `assets/icon.png`。
 2. 由宿主安装依赖，或在插件运行环境的项目目录执行 `python -m pip install -r requirements.txt`。
 3. 重载插件，发送 `/奶龙状态`。首次抽图才联网加载索引，也可在管理页提前刷新。
 

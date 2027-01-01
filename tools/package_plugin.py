@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import re
 import shutil
@@ -10,8 +11,24 @@ import subprocess
 import zipfile
 from pathlib import Path
 
+from PIL import Image
+
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS_GIT = Path("C:/Program Files/Git/cmd/git.exe")
+
+
+def validate_icon(archive: zipfile.ZipFile, prefix: str, manifest: dict) -> None:
+    icon = manifest["display"]["icon"]
+    if icon["type"] != "local" or icon["value"] != "assets/icon.png":
+        raise ValueError("清单必须声明本地图标 assets/icon.png")
+    name = prefix + icon["value"]
+    if name not in archive.namelist() or archive.getinfo(name).file_size > 512 * 1024:
+        raise ValueError("安装包内图标缺失或超过 512 KiB")
+    data = archive.read(name)
+    with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+        image.verify()
+    with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+        image.load()
 
 
 def main() -> None:
@@ -34,8 +51,9 @@ def main() -> None:
     version = manifest["version"]
     if manifest["id"] != "github.sora-maru.nailong" or not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version):
         raise ValueError("清单标识或版本号不合法")
-    if not {"plugin.py", "config.py", "webui.json", "webui/index.html", "nailong_core/__init__.py"} <= files.keys():
-        raise ValueError("插件入口或管理页文件缺失")
+    required = {"plugin.py", "config.py", "webui.json", "webui/index.html", "nailong_core/__init__.py", "assets/icon.png"}
+    if missing := required - files.keys():
+        raise ValueError(f"HEAD 缺少必需文件：{sorted(missing)}")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     target = output / f"maibot_plugin_nailong-{version}.zip"
@@ -46,8 +64,10 @@ def main() -> None:
     with zipfile.ZipFile(target) as archive:
         if archive.testzip() is not None or archive.namelist() != [prefix + name for name in sorted(files)]:
             raise RuntimeError("压缩包校验或文件清单不一致。")
-        if json.loads(archive.read(prefix + "_manifest.json")) != manifest:
+        packaged_manifest = json.loads(archive.read(prefix + "_manifest.json"))
+        if packaged_manifest != manifest:
             raise RuntimeError("清单内容不一致")
+        validate_icon(archive, prefix, packaged_manifest)
         for name, content in files.items():
             if archive.read(prefix + name) != content:
                 raise RuntimeError(f"文件内容不一致：{name}")
